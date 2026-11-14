@@ -1,0 +1,294 @@
+// Shared TypeScript types for NetPulse 2.0.
+// These must match the V2 backend API contracts exactly.
+// All timestamps are UTC epoch milliseconds (integer).
+
+export type HostStatus = 'online' | 'stale' | 'offline' | 'unknown';
+
+export type AlertStatus = 'active' | 'resolved' | 'acknowledged';
+
+export type IncidentStatus = 'open' | 'acknowledged' | 'resolved' | 'closed';
+
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error' | 'fatal';
+
+export type ProbeResult = 'pass' | 'fail' | 'warn';
+
+export type MetricUnit = 'percent' | 'milliseconds' | 'bytes_per_second';
+
+// Canonical metric identifiers - must match backend VALID_METRIC_IDS
+export const METRIC_IDS = {
+  CPU_TOTAL: 'cpu.total',
+  MEM_USED_PCT: 'mem.used_pct',
+  DISK_USED_PCT: 'disk.used_pct',
+  NET_RX: 'net.rx',
+  NET_TX: 'net.tx',
+  PROBE_LATENCY: 'probe.latency',
+  PROBE_LOSS: 'probe.loss',
+  PROBE_JITTER: 'probe.jitter',
+} as const;
+
+export type MetricId = (typeof METRIC_IDS)[keyof typeof METRIC_IDS];
+
+export const METRIC_UNITS: Record<MetricId, MetricUnit> = {
+  [METRIC_IDS.CPU_TOTAL]: 'percent',
+  [METRIC_IDS.MEM_USED_PCT]: 'percent',
+  [METRIC_IDS.DISK_USED_PCT]: 'percent',
+  [METRIC_IDS.NET_RX]: 'bytes_per_second',
+  [METRIC_IDS.NET_TX]: 'bytes_per_second',
+  [METRIC_IDS.PROBE_LATENCY]: 'milliseconds',
+  [METRIC_IDS.PROBE_LOSS]: 'percent',
+  [METRIC_IDS.PROBE_JITTER]: 'milliseconds',
+};
+
+// Display names for metrics
+export const METRIC_DISPLAY_NAMES: Record<MetricId, string> = {
+  [METRIC_IDS.CPU_TOTAL]: 'CPU Total',
+  [METRIC_IDS.MEM_USED_PCT]: 'Memory Used',
+  [METRIC_IDS.DISK_USED_PCT]: 'Disk Used',
+  [METRIC_IDS.NET_RX]: 'Network RX',
+  [METRIC_IDS.NET_TX]: 'Network TX',
+  [METRIC_IDS.PROBE_LATENCY]: 'Probe Latency',
+  [METRIC_IDS.PROBE_LOSS]: 'Probe Packet Loss',
+  [METRIC_IDS.PROBE_JITTER]: 'Probe Jitter',
+};
+
+export interface Host {
+  host_id: string;
+  subnet_id: string | null;
+  hostname: string;
+  status: HostStatus;
+  last_seen: number | null;
+  last_ip: string | null;
+  first_seen: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface HostCreate {
+  host_id: string;
+  subnet_id: string | null;
+  hostname: string;
+}
+
+export interface HostUpdate {
+  subnet_id?: string | null;
+  hostname?: string;
+  status?: HostStatus;
+  last_seen?: number | null;
+  last_ip?: string | null;
+}
+
+export interface Subnet {
+  id: string;
+  name: string;
+  cidr: string;
+  description: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SubnetCreate {
+  id: string;
+  name: string;
+  cidr: string;
+  description?: string | null;
+}
+
+export interface MetricPoint {
+  host_id: string;
+  metric_id: MetricId;
+  value: number;
+  unit: MetricUnit;
+  timestamp: number;
+}
+
+export interface MetricPointResponse {
+  id: number;
+  host_id: string;
+  metric_id: string;
+  value: number;
+  unit: string;
+  dimensions: Record<string, string>;
+  timestamp: number;
+}
+
+export interface MetricListResponse {
+  host_id: string;
+  metric_id: string;
+  points: MetricPointResponse[];
+}
+
+export interface Probe {
+  id: number;
+  host_id: string;
+  probe_type: string;
+  target: string;
+  latency_ms: number | null;
+  packet_loss_pct: number | null;
+  jitter_ms: number | null;
+  success: boolean;
+  timestamp: number;
+}
+
+
+export interface DiskPartition {
+  id: number;
+  host_id: string;
+  device: string;
+  mountpoint: string;
+  fs_type: string;
+  total_bytes: number;
+  free_bytes: number;
+  used_bytes: number;
+  used_pct: number;
+  read_only: boolean;
+  updated_at: number;
+}
+
+export interface ProcessSnapshot {
+  id: number;
+  host_id: string;
+  pid: number;
+  name: string;
+  cpu_pct: number | null;
+  mem_bytes: number | null;
+  threads?: number | null;
+  start_time?: number | null;
+  cmdline: string | null;
+  timestamp: number;
+}
+
+export interface LogEvent {
+  id: number;
+  host_id: string;
+  level: LogLevel;
+  message: string;
+  source: string | null;
+  timestamp: number;
+}
+
+export interface Alert {
+  id: string;
+  host_id: string;
+  hostname?: string | null;
+  rule_id: string | null;
+  severity: string;
+  code: string;
+  title: string;
+  description: string | null;
+  status: AlertStatus;
+  value?: number | null;
+  threshold?: number | null;
+  created_at: number;
+  fired_at?: number | null;
+  resolved_at: number | null;
+  acknowledged_at: number | null;
+  acknowledged_by: string | null;
+  silenced_until?: number | null;
+  last_evaluated_at?: number | null;
+  // Detail endpoint extras
+  metric_id?: string | null;
+  metric_samples?: { value: number; timestamp: number }[];
+  related_events?: EventRecord[];
+  last_seen?: number | null;
+  last_ip?: string | null;
+}
+
+export interface AlertRule {
+  id: string;
+  name: string;
+  description: string | null;
+  category: string;
+  metric_id: string | null;
+  operator: string;
+  threshold: number;
+  warn_threshold: number | null;
+  duration_seconds: number;
+  eval_window_seconds: number;
+  severity: string;
+  enabled: number;
+  scope: string;
+  scope_value: string | null;
+  grace_period_seconds: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface AlertRuleCreate {
+  name: string;
+  description?: string | null;
+  category?: string;
+  metric_id?: string | null;
+  operator?: string;
+  threshold: number;
+  warn_threshold?: number | null;
+  duration_seconds?: number;
+  eval_window_seconds?: number;
+  severity?: string;
+  enabled?: boolean;
+  scope?: string;
+  scope_value?: string | null;
+  grace_period_seconds?: number;
+}
+
+export interface EventRecord {
+  id: number;
+  event_type: string;
+  host_id: string | null;
+  alert_id: string | null;
+  severity: string;
+  source: string;
+  summary: string;
+  detail: Record<string, unknown> | null;
+  correlation_id: string | null;
+  actor: string | null;
+  timestamp: number;
+}
+
+export interface AlertSummary {
+  active: number;
+  acknowledged: number;
+  resolved: number;
+  critical: number;
+  warning: number;
+  info: number;
+  by_status: Record<string, number>;
+  by_severity: Record<string, number>;
+}
+
+export interface Incident {
+  id: string;
+  host_id: string;
+  title: string;
+  severity: string;
+  status: IncidentStatus;
+  created_at: number;
+  resolved_at: number | null;
+  closed_at: number | null;
+  acknowledged_at: number | null;
+  acknowledged_by: string | null;
+}
+
+export interface Diagnostic {
+  id: number;
+  host_id: string;
+  check_name: string;
+  result: ProbeResult;
+  severity: string;
+  message: string | null;
+  timestamp: number;
+}
+
+export interface FleetSummary {
+  total_hosts: number;
+  online_hosts: number;
+  stale_hosts: number;
+  offline_hosts: number;
+  unknown_hosts: number;
+  total_alerts: number;
+  active_alerts: number;
+}
+
+export interface ApiError {
+  message: string;
+  status_code: number;
+}
