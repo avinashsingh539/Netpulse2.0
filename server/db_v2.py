@@ -8,7 +8,7 @@ import aiosqlite
 import time
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -268,6 +268,7 @@ CREATE TABLE IF NOT EXISTS alerts (
         CHECK(status IN ('active', 'resolved', 'acknowledged')),
     value REAL,
     threshold REAL,
+    evidence TEXT,                -- JSON: structured evidence for Windows/hardware alerts
     created_at INTEGER NOT NULL,
     fired_at INTEGER,
     resolved_at INTEGER,
@@ -333,6 +334,42 @@ CREATE TABLE IF NOT EXISTS incident_events (
 );
 CREATE INDEX IF NOT EXISTS idx_incident_events_incident_id ON incident_events(incident_id);
 CREATE INDEX IF NOT EXISTS idx_incident_events_created_at ON incident_events(created_at);
+
+-- Windows OS events (uploaded by agent after recovery/discovery)
+CREATE TABLE IF NOT EXISTS windows_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    host_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL UNIQUE,   -- host_id+channel+provider+record_id
+    channel TEXT NOT NULL,              -- e.g. System, Application
+    provider TEXT NOT NULL,
+    event_id INTEGER NOT NULL,
+    event_record_id INTEGER NOT NULL,
+    level INTEGER,                      -- Windows event level (1=Critical,2=Error,3=Warning,4=Info)
+    level_display TEXT,
+    event_time INTEGER NOT NULL,        -- UTC epoch ms of original Windows event
+    detected_at INTEGER NOT NULL,       -- UTC epoch ms when agent uploaded
+    message TEXT,
+    raw_data TEXT,                      -- JSON: full event data/properties
+    alert_id TEXT,                      -- linked alert if one was created
+    FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_windows_events_host_time ON windows_events(host_id, event_time);
+CREATE INDEX IF NOT EXISTS idx_windows_events_fingerprint ON windows_events(fingerprint);
+CREATE INDEX IF NOT EXISTS idx_windows_events_provider ON windows_events(provider, event_id);
+
+-- Agent event collector state (checkpoints for incremental scanning)
+CREATE TABLE IF NOT EXISTS agent_collector_state (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    host_id TEXT NOT NULL,
+    collector_name TEXT NOT NULL,       -- e.g. 'windows_events:System'
+    last_record_id INTEGER,             -- last processed EventRecordID
+    last_event_time INTEGER,            -- UTC epoch ms of last processed event
+    last_scan_at INTEGER,               -- UTC epoch ms of last successful scan
+    scan_error TEXT,                    -- last scan error if any
+    UNIQUE(host_id, collector_name),
+    FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_agent_collector_state_host ON agent_collector_state(host_id);
 
 -- Diagnostics
 CREATE TABLE IF NOT EXISTS diagnostics (
@@ -439,6 +476,7 @@ async def initialize(db_path: str) -> None:
             "alerts": {
                 "value": "REAL",
                 "threshold": "REAL",
+                "evidence": "TEXT",
                 "fired_at": "INTEGER",
                 "silenced_until": "INTEGER",
                 "last_evaluated_at": "INTEGER",

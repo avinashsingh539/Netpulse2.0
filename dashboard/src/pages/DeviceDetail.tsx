@@ -8,8 +8,9 @@ import CpuHeatmap from '../charts/CpuHeatmap';
 import { EmptyState, ErrorState, LoadingState, PageHeader, Panel, StatusBadge, formatTimestamp } from '../components/ui/PagePrimitives';
 import { ChartErrorBoundary } from '../components/ui/ChartErrorBoundary';
 
+// ── Metric definitions ─────────────────────────────────────────────────────
 const METRICS = [
-  { id: 'cpu.total', label: 'CPU utilization', unit: '%' , color: '#5B8DEF' },
+  { id: 'cpu.total', label: 'CPU utilization', unit: '%', color: '#5B8DEF' },
   { id: 'mem.used_pct', label: 'Memory utilization', unit: '%', color: '#A78BFA' },
   { id: 'disk.used_pct', label: 'Disk utilization', unit: '%', color: '#F5A524' },
   { id: 'net.rx', label: 'Network receive', unit: 'B/s', color: '#38BDF8' },
@@ -17,6 +18,78 @@ const METRICS = [
   { id: 'probe.latency', label: 'Probe latency', unit: 'ms', color: '#EC4899' },
 ];
 
+// ── Time-range presets ─────────────────────────────────────────────────────
+interface RangePreset {
+  label: string;
+  durationMs: number;
+  /** How many raw samples to request from the backend for this window. */
+  limit: number;
+  /** Use 1-minute aggregates for ranges ≥ 6 h, 1-hour aggregates for 7 d. */
+  step?: '1m' | '1h';
+}
+
+const RANGE_PRESETS: RangePreset[] = [
+  { label: '30 min', durationMs: 30 * 60_000, limit: 200 },
+  { label: '2 h',   durationMs: 2 * 60 * 60_000, limit: 500 },
+  { label: '6 h',   durationMs: 6 * 60 * 60_000, limit: 500, step: '1m' },
+  { label: '24 h',  durationMs: 24 * 60 * 60_000, limit: 500, step: '1m' },
+  { label: '7 d',   durationMs: 7 * 24 * 60 * 60_000, limit: 500, step: '1h' },
+];
+
+const DEFAULT_PRESET_INDEX = 1; // 2 h
+
+// ── KPI card ───────────────────────────────────────────────────────────────
+interface KpiCardProps {
+  label: string;
+  value?: number;
+  unit: string;
+  /** Timestamp of the sample backing this value (epoch ms). */
+  sampleTs?: number;
+  isOffline: boolean;
+}
+
+function KpiCard({ label, value, unit, sampleTs, isOffline }: KpiCardProps) {
+  const display = value?.toFixed(1) ?? '—';
+  return (
+    <div className="panel">
+      <p className="text-xs text-[var(--color-text-muted)]">{label}</p>
+      <p className="mt-2 font-mono text-2xl">
+        {display}
+        {value !== undefined && <span className="text-sm text-[var(--color-text-muted)]">{unit}</span>}
+      </p>
+      {isOffline && sampleTs !== undefined && (
+        <p className="mt-1 text-[10px] text-amber-400">Last recorded {formatTimestamp(sampleTs)}</p>
+      )}
+      {isOffline && sampleTs === undefined && (
+        <p className="mt-1 text-[10px] text-[var(--color-text-muted)]">No data</p>
+      )}
+    </div>
+  );
+}
+
+// ── Out-of-range notice ────────────────────────────────────────────────────
+interface OutOfRangeNoticeProps {
+  hasHistory: boolean;
+  onViewLastAvailable: () => void;
+}
+
+function OutOfRangeNotice({ hasHistory, onViewLastAvailable }: OutOfRangeNoticeProps) {
+  if (!hasHistory) return null;
+  return (
+    <div className="mb-4 rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-xs text-amber-300">
+      <span className="font-medium">No samples in the selected time range.</span>
+      {' '}Historical telemetry is available.{' '}
+      <button
+        className="ml-1 underline hover:text-amber-100"
+        onClick={onViewLastAvailable}
+      >
+        View last available telemetry
+      </button>
+    </div>
+  );
+}
+
+// ── Main component ─────────────────────────────────────────────────────────
 export default function DeviceDetail() {
   const { agentId = '' } = useParams();
   const [host, setHost] = useState<Host | null>(null);
@@ -28,16 +101,58 @@ export default function DeviceDetail() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  // ── Selected time-range preset ───────────────────────────────────────────
+  const [presetIndex, setPresetIndex] = useState<number>(DEFAULT_PRESET_INDEX);
+
+  // ── "Historical fallback" mode: when selected range has no samples but
+  //    history exists, we can jump to the most recent available data.
+  //    This state stores the adjusted range, or null when not active.
+  const [historicalFallback, setHistoricalFallback] = useState<{ start: number; end: number } | null>(null);
+
+  const selectedPreset = RANGE_PRESETS[presetIndex];
+
+  // The active chart range: either the standard rolling window or the
+  // historical fallback range. Recomputed on each render so the rolling
+  // window always reflects the current moment.
+  const chartRange = useMemo(() => {
+    if (historicalFallback) return historicalFallback;
+    const now = Date.now();
+    return {
+      start: now - selectedPreset.durationMs,
+      end: now + 60_000, // 1-minute future buffer for clock skew
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [presetIndex, historicalFallback, metrics, coreMetrics]);
+
+  // ── Data fetching ────────────────────────────────────────────────────────
   const refresh = useCallback(async () => {
     if (!agentId) return;
+    // When in historical-fallback mode, fetch with explicit from/to so we get
+    // the right samples from the backend even for older windows.
+    const fetchFrom = historicalFallback?.start;
+    const fetchTo = historicalFallback?.end ?? (Date.now() + 60_000);
+    const fetchFromNormal = Date.now() - selectedPreset.durationMs;
+
     try {
       const [nextHost, nextMetrics, nextCores, nextProcesses, nextInterfaces, nextPartitions] = await Promise.all([
         liveDataSource.getHost(agentId),
         Promise.all(METRICS.map(async metric => {
-          const response = await liveDataSource.getHostMetrics(agentId, metric.id, 120);
+          const response = await liveDataSource.getHostMetrics(
+            agentId,
+            metric.id,
+            selectedPreset.limit,
+            fetchFrom ?? fetchFromNormal,
+            fetchTo,
+          );
           return [metric.id, response.points] as const;
         })),
-        liveDataSource.getHostMetrics(agentId, 'cpu.core', 500).then(response => response.points),
+        liveDataSource.getHostMetrics(
+          agentId,
+          'cpu.core',
+          selectedPreset.limit,
+          fetchFrom ?? fetchFromNormal,
+          fetchTo,
+        ).then(response => response.points),
         liveDataSource.listProcessSnapshots(agentId),
         fetch(`/api/v2/hosts/${encodeURIComponent(agentId)}/interfaces`).then(async response => {
           if (!response.ok) throw new Error(`Interface API returned ${response.status}`);
@@ -55,48 +170,186 @@ export default function DeviceDetail() {
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Failed to load host details');
     } finally { setLoading(false); }
-  }, [agentId]);
+  }, [agentId, presetIndex, historicalFallback, selectedPreset]);
+
+  // Clear historical fallback when user changes the preset manually.
+  const selectPreset = useCallback((index: number) => {
+    setHistoricalFallback(null);
+    setPresetIndex(index);
+  }, []);
 
   useEffect(() => { void refresh(); const timer = window.setInterval(() => void refresh(), 10000); return () => window.clearInterval(timer); }, [refresh]);
-  if (loading) return <LoadingState label="Loading host telemetry…" />;
-  if (error && !host) return <ErrorState message={error} onRetry={() => void refresh()} />;
-  if (!host) return <EmptyState title="Host not found" description="The requested host is not present in the V2 inventory." />;
 
-  const aggregatePoints = (points: MetricPointResponse[]) => {
+  // ── Derived data — must all live above any conditional return ────────────
+
+  const aggregatePoints = useCallback((points: MetricPointResponse[]) => {
     const byTimestamp = new Map<number, number>();
     for (const point of points) {
       const bucket = Math.floor(point.timestamp / 1000) * 1000;
       byTimestamp.set(bucket, (byTimestamp.get(bucket) ?? 0) + point.value);
     }
     return [...byTimestamp.entries()].sort((a, b) => a[0] - b[0]).map(([timestamp, value]) => ({ timestamp, value }));
-  };
-  const metricPoints = (metricId: string) => metrics[metricId] ?? [];
-  const displayedPoints = (metricId: string) => (metricId === 'net.rx' || metricId === 'net.tx')
+  }, []);
+
+  const metricPoints = useCallback((metricId: string) => metrics[metricId] ?? [], [metrics]);
+
+  const displayedPoints = useCallback((metricId: string) => (metricId === 'net.rx' || metricId === 'net.tx')
     ? aggregatePoints(metricPoints(metricId))
-    : metricPoints(metricId).map(point => ({ timestamp: point.timestamp, value: point.value }));
-  const latestValue = (metricId: string) => displayedPoints(metricId).at(-1)?.value;
-  const seriesFor = (metric: typeof METRICS[number]) => [{ name: metric.label, color: metric.color, data: displayedPoints(metric.id) }];
-  const coreHeatmapData = coreMetrics.map(point => ({
+    : metricPoints(metricId).map(point => ({ timestamp: point.timestamp, value: point.value })),
+  [aggregatePoints, metricPoints]);
+
+  // latestValue is derived from ALL available points (not chart-range filtered)
+  // so the KPI card stays meaningful even when the range has no points.
+  const latestPoint = useCallback((metricId: string) => displayedPoints(metricId).at(-1), [displayedPoints]);
+  const latestValue = useCallback((metricId: string) => latestPoint(metricId)?.value, [latestPoint]);
+
+  const seriesFor = useCallback((metric: typeof METRICS[number]) => [{ name: metric.label, color: metric.color, data: displayedPoints(metric.id) }], [displayedPoints]);
+
+  const coreHeatmapData = useMemo(() => coreMetrics.map(point => ({
     timestamp: point.timestamp,
     core: Number(point.dimensions?.core ?? 0),
     value: point.value,
-  })).filter(point => Number.isFinite(point.core));
-  // Use a 2-hour rolling window so recent data is always visible.
-  // useMemo stabilises the object reference so TimeSeriesPanel's useMemo
-  // doesn't recompute on every render tick.
-  const chartRange = useMemo(
-    () => ({ start: Date.now() - 2 * 60 * 60_000, end: Date.now() + 60_000 }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [metrics, coreMetrics], // recalculate when new data arrives
-  );
+  })).filter(point => Number.isFinite(point.core)), [coreMetrics]);
+
+  // Detect whether ANY metric has points outside the current chart range
+  // but inside the full fetched set. Used to trigger the out-of-range notice.
+  const { anyPointsInRange, anyHistoricalPoints } = useMemo(() => {
+    let inRange = false;
+    let hasPoints = false;
+    for (const metricDef of METRICS) {
+      const pts = displayedPoints(metricDef.id);
+      if (pts.length > 0) hasPoints = true;
+      if (pts.some(p => p.timestamp >= chartRange.start && p.timestamp <= chartRange.end)) {
+        inRange = true;
+        break;
+      }
+    }
+    return { anyPointsInRange: inRange, anyHistoricalPoints: hasPoints };
+  }, [displayedPoints, chartRange]);
+
+  // Handler: jump chart range to bracket the most recent available sample.
+  const handleViewLastAvailable = useCallback(() => {
+    // Find the latest timestamp across all metrics.
+    let latest = 0;
+    for (const metricDef of METRICS) {
+      const pts = displayedPoints(metricDef.id);
+      const last = pts.at(-1);
+      if (last && last.timestamp > latest) latest = last.timestamp;
+    }
+    if (latest === 0) return;
+    // Centre a 2-hour window around the latest sample.
+    const windowMs = 2 * 60 * 60_000;
+    setHistoricalFallback({
+      start: latest - windowMs,
+      end: latest + 60_000,
+    });
+  }, [displayedPoints]);
+
+  const isOffline = host?.status === 'offline' || host?.status === 'stale';
+  const isHistoricalView = historicalFallback !== null;
+
+  // ── Conditional returns must come after ALL hooks ────────────────────────
+  if (loading) return <LoadingState label="Loading host telemetry…" />;
+  if (error && !host) return <ErrorState message={error} onRetry={() => void refresh()} />;
+  if (!host) return <EmptyState title="Host not found" description="The requested host is not present in the V2 inventory." />;
+
+  const showOutOfRangeNotice = !anyPointsInRange && anyHistoricalPoints && !isHistoricalView;
+
   return <div>
     <div className="mb-4"><Link to="/devices" className="inline-flex items-center gap-2 text-xs text-[var(--color-text-secondary)] hover:text-[var(--color-accent)]"><ArrowLeft className="h-3.5 w-3.5" />Back to hosts</Link></div>
-    <PageHeader title={host.hostname} description={`${host.host_id}${host.last_ip ? ` · ${host.last_ip}` : ''}`} action={<div className="flex items-center gap-3"><StatusBadge status={host.status} /><button onClick={() => void refresh()} className="inline-flex items-center gap-2 rounded-md border border-[var(--color-border)] px-3 py-2 text-xs text-[var(--color-text-secondary)]"><RefreshCw className="h-3.5 w-3.5" />Refresh</button></div>} />
+    <PageHeader
+      title={host.hostname}
+      description={`${host.host_id}${host.last_ip ? ` · ${host.last_ip}` : ''}`}
+      action={<div className="flex items-center gap-3">
+        {isHistoricalView && (
+          <span className="rounded bg-amber-500/15 px-2 py-1 text-[10px] font-medium text-amber-300">
+            Historical view — <button className="underline" onClick={() => setHistoricalFallback(null)}>back to live</button>
+          </span>
+        )}
+        <StatusBadge status={host.status} />
+        <button onClick={() => void refresh()} className="inline-flex items-center gap-2 rounded-md border border-[var(--color-border)] px-3 py-2 text-xs text-[var(--color-text-secondary)]"><RefreshCw className="h-3.5 w-3.5" />Refresh</button>
+      </div>}
+    />
+
+    {/* Offline stale notice */}
+    {isOffline && (
+      <div className="mb-4 rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-300">
+        <span className="font-medium">Host is {host.status}.</span>
+        {' '}Last telemetry received{' '}
+        <span className="font-mono">{formatTimestamp(host.last_seen)}</span>.
+        {' '}Historical charts show the most recently recorded samples.
+      </div>
+    )}
+
     {error && <div className="mb-4"><ErrorState message={`Refresh failed: ${error}`} onRetry={() => void refresh()} /></div>}
-    <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4"><div className="panel"><p className="text-xs text-[var(--color-text-muted)]">CPU</p><p className="mt-2 font-mono text-2xl">{latestValue('cpu.total')?.toFixed(1) ?? '—'}<span className="text-sm text-[var(--color-text-muted)]">%</span></p></div><div className="panel"><p className="text-xs text-[var(--color-text-muted)]">Memory</p><p className="mt-2 font-mono text-2xl">{latestValue('mem.used_pct')?.toFixed(1) ?? '—'}<span className="text-sm text-[var(--color-text-muted)]">%</span></p></div><div className="panel"><p className="text-xs text-[var(--color-text-muted)]">Disk</p><p className="mt-2 font-mono text-2xl">{latestValue('disk.used_pct')?.toFixed(1) ?? '—'}<span className="text-sm text-[var(--color-text-muted)]">%</span></p></div><div className="panel"><p className="text-xs text-[var(--color-text-muted)]">Last seen</p><p className="mt-2 text-sm">{formatTimestamp(host.last_seen)}</p></div></div>
-    <div className="mb-4 grid grid-cols-1 gap-4 lg:grid-cols-2">{METRICS.map(metric => <Panel key={metric.id} title={metric.label} subtitle={`Latest: ${latestValue(metric.id)?.toFixed(2) ?? '—'} ${metric.unit}`}><ChartErrorBoundary chartName={metric.label}><TimeSeriesPanel series={seriesFor(metric)} range={chartRange} height={190} emptyMessage="No samples received yet" /></ChartErrorBoundary></Panel>)}</div>
+
+    {/* KPI cards */}
+    <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+      {(['cpu.total', 'mem.used_pct', 'disk.used_pct'] as const).map((id, i) => {
+        const label = ['CPU', 'Memory', 'Disk'][i];
+        const unit = '%';
+        const val = latestValue(id);
+        const ts = latestPoint(id)?.timestamp;
+        return <KpiCard key={id} label={label} value={val} unit={unit} sampleTs={ts} isOffline={isOffline} />;
+      })}
+      <div className="panel">
+        <p className="text-xs text-[var(--color-text-muted)]">Last seen</p>
+        <p className="mt-2 text-sm">{formatTimestamp(host.last_seen)}</p>
+        {isOffline && <p className="mt-1 text-[10px] text-amber-400">Offline / stale</p>}
+      </div>
+    </div>
+
+    {/* Time-range selector */}
+    <div className="mb-4 flex items-center gap-2 text-xs">
+      <span className="text-[var(--color-text-muted)]">Range:</span>
+      {RANGE_PRESETS.map((preset, index) => (
+        <button
+          key={preset.label}
+          onClick={() => selectPreset(index)}
+          className={`rounded px-2 py-1 border ${
+            presetIndex === index && !isHistoricalView
+              ? 'border-[var(--color-accent)] text-[var(--color-accent)] bg-[var(--color-accent)]/10'
+              : 'border-[var(--color-border)] text-[var(--color-text-secondary)] hover:border-[var(--color-accent)]/50'
+          }`}
+        >
+          {preset.label}
+        </button>
+      ))}
+      {isHistoricalView && (
+        <span className="ml-2 rounded px-2 py-1 border border-amber-500/50 text-amber-300 bg-amber-500/10">
+          Historical window
+        </span>
+      )}
+    </div>
+
+    {/* Out-of-range notice */}
+    {showOutOfRangeNotice && (
+      <OutOfRangeNotice hasHistory={anyHistoricalPoints} onViewLastAvailable={handleViewLastAvailable} />
+    )}
+
+    {/* Metric charts */}
+    <div className="mb-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
+      {METRICS.map(metric => (
+        <Panel key={metric.id} title={metric.label} subtitle={`Latest: ${latestValue(metric.id)?.toFixed(2) ?? '—'} ${metric.unit}${isOffline && latestPoint(metric.id) ? ' (last recorded)' : ''}`}>
+          <ChartErrorBoundary chartName={metric.label}>
+            <TimeSeriesPanel
+              series={seriesFor(metric)}
+              range={chartRange}
+              height={190}
+              emptyMessage={anyHistoricalPoints ? 'No samples in this time range' : 'No samples received yet'}
+            />
+          </ChartErrorBoundary>
+        </Panel>
+      ))}
+    </div>
+
+    {/* CPU per-core heatmap */}
     <div className="mb-4"><Panel title="CPU per-core utilization" subtitle="Per-core samples identified by the agent's core dimension"><ChartErrorBoundary chartName="CPU Heatmap">{coreHeatmapData.length === 0 ? <EmptyState title="No per-core samples yet" description="Per-core CPU points will appear after the CPU collector completes its next cycle." /> : <CpuHeatmap data={coreHeatmapData} height={Math.max(160, Math.min(360, 90 + new Set(coreHeatmapData.map(point => point.core)).size * 22))} />}</ChartErrorBoundary></Panel></div>
+
+    {/* Disk partitions */}
     <div className="mb-4"><Panel title="Disk partitions" subtitle="Latest volume capacity and usage inventory">{partitions.length === 0 ? <EmptyState title="No disk inventory reported" description="Disk partition inventory is refreshed independently of the time-series metrics." /> : <div className="overflow-x-auto"><table className="w-full min-w-[560px] text-left text-xs"><thead className="border-b border-[var(--color-border)] text-[var(--color-text-muted)]"><tr><th className="px-2 py-2">MOUNT</th><th className="px-2 py-2">DEVICE</th><th className="px-2 py-2 text-right">USED</th><th className="px-2 py-2 text-right">FREE</th><th className="px-2 py-2 text-right">USED %</th></tr></thead><tbody>{partitions.map(partition => <tr key={`${partition.device}-${partition.mountpoint}`} className="border-b border-[var(--color-border)]/70"><td className="px-2 py-2 font-mono">{partition.mountpoint}</td><td className="px-2 py-2">{partition.device}</td><td className="px-2 py-2 text-right">{(partition.used_bytes / 1073741824).toFixed(2)} GB</td><td className="px-2 py-2 text-right">{(partition.free_bytes / 1073741824).toFixed(2)} GB</td><td className="px-2 py-2 text-right font-mono">{partition.used_pct.toFixed(1)}%</td></tr>)}</tbody></table></div>}</Panel></div>
+
+    {/* Processes and interfaces */}
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.4fr_1fr]"><Panel title="Top processes" subtitle="Latest process snapshot ordered by CPU and memory"><div className="overflow-x-auto">{processes.length === 0 ? <EmptyState title="No process snapshot yet" description="Process data is collected on the configured process interval." /> : <table className="w-full min-w-[460px] text-left text-xs"><thead className="border-b border-[var(--color-border)] text-[var(--color-text-muted)]"><tr><th className="px-2 py-2">PID</th><th className="px-2 py-2">PROCESS</th><th className="px-2 py-2 text-right">CPU</th><th className="px-2 py-2 text-right">MEMORY</th><th className="px-2 py-2 text-right">THREADS</th></tr></thead><tbody>{processes.map(proc => <tr key={`${proc.pid}-${proc.start_time ?? 'na'}`} className="border-b border-[var(--color-border)]/70"><td className="px-2 py-2 font-mono">{proc.pid}</td><td className="px-2 py-2">{proc.name}</td><td className="px-2 py-2 text-right font-mono">{proc.cpu_pct?.toFixed(1) ?? '—'}%</td><td className="px-2 py-2 text-right font-mono">{proc.mem_bytes == null ? '—' : `${(proc.mem_bytes / 1048576).toFixed(1)} MB`}</td><td className="px-2 py-2 text-right font-mono">{proc.threads ?? '—'}</td></tr>)}</tbody></table>}</div></Panel>
       <Panel title="Network interfaces" subtitle="Latest inventory reported by this host">{interfaces.length === 0 ? <EmptyState title="No interfaces reported" /> : <div className="space-y-2">{interfaces.map((iface, index) => <div key={`${String(iface.interface_name)}-${index}`} className="rounded-md border border-[var(--color-border)] p-3"><div className="flex items-center justify-between gap-2"><span className="text-xs font-medium">{String(iface.interface_name ?? 'Unknown interface')}</span><span className="text-[10px] text-[var(--color-text-muted)]">{String(iface.interface_type ?? 'unknown')}</span></div><p className="mt-1 font-mono text-[10px] text-[var(--color-text-secondary)]">{Array.isArray(iface.ip_addresses) ? iface.ip_addresses.join(', ') : 'No IP address'}</p></div>)}</div>}</Panel></div>
   </div>;

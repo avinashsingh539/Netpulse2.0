@@ -43,10 +43,12 @@ ENROLLMENT_GRACE_SECONDS = int(os.getenv("NETPULSE_ALERT_GRACE_SECONDS", "120"))
 DEFAULT_RULES: list[dict[str, Any]] = [
     {
         "id": "rule-host-offline",
-        "name": "Agent offline",
+        "name": "Agent heartbeat lost — host unreachable",
         "description": (
-            "Fires when a host has not sent a heartbeat within the configured "
-            "heartbeat timeout window."
+            "No heartbeat received from this host within the configured heartbeat "
+            "timeout window. The host may be powered off, network-disconnected, "
+            "the agent may have stopped, or the OS may be unresponsive. "
+            "The root cause cannot be determined from a missed heartbeat alone."
         ),
         "category": "availability",
         "metric_id": None,
@@ -202,7 +204,8 @@ DEFAULT_RULES: list[dict[str, Any]] = [
         "name": "Telemetry missing",
         "description": (
             "No CPU or memory metrics received from this host within 5 minutes "
-            "while the host is not explicitly offline."
+            "while the host is not explicitly offline. The host appears reachable "
+            "(heartbeat is live) but expected metrics are not arriving."
         ),
         "category": "availability",
         "metric_id": "cpu.total",
@@ -217,7 +220,238 @@ DEFAULT_RULES: list[dict[str, Any]] = [
         "scope_value": None,
         "grace_period_seconds": ENROLLMENT_GRACE_SECONDS,
     },
+    # ----- Windows OS rules -----
+    {
+        "id": "rule-win-bugcheck",
+        "name": "Windows system crash detected",
+        "description": (
+            "A Windows bugcheck (BSOD/stop code) was recorded in the Windows "
+            "Event Log and uploaded by the agent after system recovery. "
+            "The alert preserves the actual stop code, event provider, and "
+            "event record ID from the Windows Event Log."
+        ),
+        "category": "windows_os",
+        "metric_id": None,
+        "operator": "event_based",
+        "threshold": 0,
+        "warn_threshold": None,
+        "duration_seconds": 0,
+        "eval_window_seconds": 86400,
+        "severity": "critical",
+        "enabled": 1,
+        "scope": "all",
+        "scope_value": None,
+        "grace_period_seconds": 0,
+    },
+    {
+        "id": "rule-win-unexpected-shutdown",
+        "name": "Unexpected Windows shutdown",
+        "description": (
+            "Windows reported an unexpected shutdown (Event ID 6008 from EventLog "
+            "or Kernel-Power 41 without confirmed bugcheck). The cause is unknown "
+            "— this may indicate a power loss, hardware fault, or OS hang."
+        ),
+        "category": "windows_os",
+        "metric_id": None,
+        "operator": "event_based",
+        "threshold": 0,
+        "warn_threshold": None,
+        "duration_seconds": 0,
+        "eval_window_seconds": 86400,
+        "severity": "warning",
+        "enabled": 1,
+        "scope": "all",
+        "scope_value": None,
+        "grace_period_seconds": 0,
+    },
+    # ----- Application rules -----
+    {
+        "id": "rule-app-crash",
+        "name": "Application crash detected",
+        "description": (
+            "An application crash was recorded in the Windows Application Event Log "
+            "(Application Error, Event ID 1000). The alert includes the faulting "
+            "application, faulting module, and exception code from the event record."
+        ),
+        "category": "application",
+        "metric_id": None,
+        "operator": "event_based",
+        "threshold": 0,
+        "warn_threshold": None,
+        "duration_seconds": 0,
+        "eval_window_seconds": 3600,
+        "severity": "warning",
+        "enabled": 1,
+        "scope": "all",
+        "scope_value": None,
+        "grace_period_seconds": 0,
+    },
+    {
+        "id": "rule-app-crash-repeated",
+        "name": "Repeated application crash",
+        "description": (
+            "The same application has crashed 3 or more times within 10 minutes, "
+            "based on Application Error records (Event ID 1000) from the Windows "
+            "Application Event Log."
+        ),
+        "category": "application",
+        "metric_id": None,
+        "operator": "event_based",
+        "threshold": 3,
+        "warn_threshold": None,
+        "duration_seconds": 600,
+        "eval_window_seconds": 3600,
+        "severity": "critical",
+        "enabled": 1,
+        "scope": "all",
+        "scope_value": None,
+        "grace_period_seconds": 0,
+    },
+    # ----- Hardware rules -----
+    {
+        "id": "rule-whea-corrected",
+        "name": "WHEA corrected hardware error",
+        "description": (
+            "Windows Hardware Error Architecture (WHEA) recorded a corrected "
+            "hardware error. A corrected error is non-fatal but indicates hardware "
+            "instability. Recurrence escalation is configurable."
+        ),
+        "category": "hardware",
+        "metric_id": None,
+        "operator": "event_based",
+        "threshold": 0,
+        "warn_threshold": None,
+        "duration_seconds": 0,
+        "eval_window_seconds": 86400,
+        "severity": "warning",
+        "enabled": 1,
+        "scope": "all",
+        "scope_value": None,
+        "grace_period_seconds": 0,
+    },
+    {
+        "id": "rule-whea-fatal",
+        "name": "WHEA fatal hardware error",
+        "description": (
+            "Windows Hardware Error Architecture (WHEA) recorded an uncorrectable "
+            "or fatal hardware error. This indicates a critical hardware fault."
+        ),
+        "category": "hardware",
+        "metric_id": None,
+        "operator": "event_based",
+        "threshold": 0,
+        "warn_threshold": None,
+        "duration_seconds": 0,
+        "eval_window_seconds": 86400,
+        "severity": "critical",
+        "enabled": 1,
+        "scope": "all",
+        "scope_value": None,
+        "grace_period_seconds": 0,
+    },
+    # ----- Storage rules -----
+    {
+        "id": "rule-disk-health-warning",
+        "name": "Physical disk health warning",
+        "description": (
+            "Get-PhysicalDisk reported a HealthStatus of Warning for a physical "
+            "disk. The affected device identity is recorded in alert evidence."
+        ),
+        "category": "storage",
+        "metric_id": None,
+        "operator": "event_based",
+        "threshold": 0,
+        "warn_threshold": None,
+        "duration_seconds": 0,
+        "eval_window_seconds": 3600,
+        "severity": "warning",
+        "enabled": 1,
+        "scope": "all",
+        "scope_value": None,
+        "grace_period_seconds": 0,
+    },
+    {
+        "id": "rule-disk-health-critical",
+        "name": "Physical disk health critical",
+        "description": (
+            "Get-PhysicalDisk reported a HealthStatus of Unhealthy or an "
+            "uncorrected read/write error from Get-StorageReliabilityCounter. "
+            "The affected device identity is recorded in alert evidence."
+        ),
+        "category": "storage",
+        "metric_id": None,
+        "operator": "event_based",
+        "threshold": 0,
+        "warn_threshold": None,
+        "duration_seconds": 0,
+        "eval_window_seconds": 3600,
+        "severity": "critical",
+        "enabled": 1,
+        "scope": "all",
+        "scope_value": None,
+        "grace_period_seconds": 0,
+    },
+    # ----- Thermal rules -----
+    {
+        "id": "rule-thermal-threshold",
+        "name": "Thermal threshold exceeded",
+        "description": (
+            "A supported hardware temperature sensor reported a value above its "
+            "configured threshold. Only fires when real sensor data is available "
+            "from the Windows hardware interface. Disabled by default — no thermal "
+            "collector is active until a supported interface is implemented."
+        ),
+        "category": "thermal",
+        "metric_id": None,
+        "operator": "event_based",
+        "threshold": 0,
+        "warn_threshold": None,
+        "duration_seconds": 0,
+        "eval_window_seconds": 3600,
+        "severity": "critical",
+        "enabled": 0,
+        "scope": "all",
+        "scope_value": None,
+        "grace_period_seconds": 0,
+    },
+    # ----- Battery rules -----
+    {
+        "id": "rule-battery-health",
+        "name": "Battery health degraded",
+        "description": (
+            "Battery health information is available from this device and indicates "
+            "a degraded state. Only fires when the platform exposes a real health "
+            "metric — not reported for desktops or unsupported configurations. "
+            "Disabled by default — no battery collector is active until a supported "
+            "interface is implemented."
+        ),
+        "category": "battery",
+        "metric_id": None,
+        "operator": "event_based",
+        "threshold": 0,
+        "warn_threshold": None,
+        "duration_seconds": 0,
+        "eval_window_seconds": 86400,
+        "severity": "warning",
+        "enabled": 0,
+        "scope": "all",
+        "scope_value": None,
+        "grace_period_seconds": 0,
+    },
 ]
+
+
+# ---------------------------------------------------------------------------
+# Utility helpers
+# ---------------------------------------------------------------------------
+
+def _fmt_epoch_ms(epoch_ms: int | None) -> str:
+    """Format an epoch-millisecond timestamp as a human-readable UTC string."""
+    if epoch_ms is None:
+        return "never"
+    import datetime
+    dt = datetime.datetime.fromtimestamp(epoch_ms / 1000.0, tz=datetime.timezone.utc)
+    return dt.strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
 # ---------------------------------------------------------------------------
@@ -256,7 +490,15 @@ async def append_event(
 # ---------------------------------------------------------------------------
 
 async def seed_default_rules(db: aiosqlite.Connection) -> None:
-    """Insert default rules if they don't yet exist. Never overwrites."""
+    """Insert default rules if they don't yet exist.
+
+    New rules are inserted; existing rules with matching IDs are not modified
+    (operator-configured values are preserved).  However, the rule name and
+    description are updated when the seed definition has changed — this ensures
+    database upgrades pick up renamed rules (e.g. "Agent offline" →
+    "Agent heartbeat lost — host unreachable") without resetting user-editable
+    fields like severity or thresholds.
+    """
     now_ms = int(time.time() * 1000)
     for rule in DEFAULT_RULES:
         await db.execute(
@@ -273,6 +515,18 @@ async def seed_default_rules(db: aiosqlite.Connection) -> None:
                 rule["severity"], rule["enabled"],
                 rule["scope"], rule.get("scope_value"),
                 rule["grace_period_seconds"], now_ms, now_ms,
+            ),
+        )
+        # Update the name, description, and category of existing rules when the
+        # seed definition has changed.  Preserves user-configured severity,
+        # thresholds, and enabled state.
+        await db.execute(
+            "UPDATE alert_rules SET name=?, description=?, category=?, updated_at=? "
+            "WHERE id=? AND (name != ? OR description != ? OR category != ?)",
+            (
+                rule["name"], rule.get("description"), rule["category"], now_ms,
+                rule["id"],
+                rule["name"], rule.get("description"), rule["category"],
             ),
         )
     await db.commit()
@@ -387,6 +641,12 @@ class AlertEngine:
         rule_id = rule["id"]
         operator = rule["operator"]
 
+        # event_based rules are created and resolved by upload endpoints, not by
+        # the condition-based evaluation loop. Skip entirely to avoid resolving
+        # existing event-based alerts when the heartbeat condition clears.
+        if operator == "event_based":
+            return
+
         condition_met, current_value = await self._check_condition(
             db, rule, host, now_ms
         )
@@ -421,11 +681,20 @@ class AlertEngine:
         host: dict,
         now_ms: int,
     ) -> tuple[bool, float | None]:
-        """Return (condition_met, current_value)."""
+        """Return (condition_met, current_value).
+
+        event_based rules are never evaluated here — they are fired externally
+        by the Windows event ingest endpoint and are excluded from the
+        condition-based loop entirely.
+        """
         operator = rule["operator"]
         threshold = rule["threshold"]
         window_ms = int(rule["eval_window_seconds"] * 1000)
         since_ms = now_ms - window_ms
+
+        # event_based rules are created by the ingest endpoint, not by polling.
+        if operator == "event_based":
+            return False, None
 
         if operator == "heartbeat_missed":
             return await self._check_heartbeat(host, now_ms, threshold)
@@ -514,7 +783,9 @@ class AlertEngine:
         host: dict,
         current_value: float | None,
         now_ms: int,
-    ) -> None:
+        evidence: dict | None = None,
+    ) -> str:
+        """Create a new active alert and return its alert_id."""
         alert_id = f"alert-{secrets.token_urlsafe(10)}"
         host_id = host["host_id"]
         hostname = host.get("hostname", host_id)
@@ -524,10 +795,24 @@ class AlertEngine:
         # Build human-readable description
         metric_id = rule.get("metric_id") or "heartbeat"
         if rule["operator"] == "heartbeat_missed":
+            age_s = current_value or "unknown"
+            last_seen = host.get("last_seen")
             description = (
-                f"{hostname} has not sent a heartbeat for "
-                f"{current_value or '?'}s (timeout={HEARTBEAT_TIMEOUT_SECONDS}s)."
+                f"{hostname} has not sent a heartbeat for {age_s}s "
+                f"(configured timeout: {HEARTBEAT_TIMEOUT_SECONDS}s). "
+                f"Last heartbeat: "
+                f"{'never' if last_seen is None else _fmt_epoch_ms(last_seen)}. "
+                f"The root cause cannot be determined from a missed heartbeat alone."
             )
+            # Build structured evidence for heartbeat alerts
+            if evidence is None:
+                evidence = {
+                    "type": "heartbeat_missed",
+                    "last_heartbeat_ms": last_seen,
+                    "age_seconds": current_value,
+                    "configured_timeout_seconds": HEARTBEAT_TIMEOUT_SECONDS,
+                    "detected_at_ms": now_ms,
+                }
         elif rule["operator"] == "missing":
             description = (
                 f"No {metric_id} samples received from {hostname} "
@@ -540,10 +825,12 @@ class AlertEngine:
                 f"(threshold: {threshold}{unit})."
             )
 
+        evidence_json = json.dumps(evidence) if evidence else None
+
         await db.execute(
             "INSERT INTO alerts(id, host_id, rule_id, severity, code, title, "
-            "description, status, value, threshold, created_at, fired_at, "
-            "last_evaluated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "description, status, value, threshold, evidence, created_at, fired_at, "
+            "last_evaluated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 alert_id, host_id, rule["id"], severity,
                 rule["id"],           # code = rule id
@@ -552,6 +839,7 @@ class AlertEngine:
                 "active",
                 current_value,
                 threshold,
+                evidence_json,
                 now_ms, now_ms, now_ms,
             ),
         )
@@ -563,6 +851,8 @@ class AlertEngine:
             "threshold": threshold,
             "operator": rule["operator"],
         }
+        if evidence:
+            event_detail["evidence"] = evidence
         await append_event(
             db,
             event_type="alert.fired",
@@ -578,6 +868,7 @@ class AlertEngine:
             "alert_fired alert_id=%s rule=%s host=%s severity=%s value=%s",
             alert_id, rule["id"], host_id, severity, current_value,
         )
+        return alert_id
 
     async def _resolve_alert(
         self,
@@ -655,3 +946,110 @@ async def record_host_event(
         detail=detail,
         timestamp=timestamp,
     )
+
+
+# ---------------------------------------------------------------------------
+# Public: open an event-based alert (called from ingest endpoints)
+# ---------------------------------------------------------------------------
+
+async def open_event_based_alert(
+    db: aiosqlite.Connection,
+    *,
+    host_id: str,
+    hostname: str,
+    rule_id: str,
+    title: str,
+    description: str,
+    severity: str,
+    evidence: dict,
+    fingerprint: str,
+    now_ms: int | None = None,
+) -> str | None:
+    """Create an event-based alert if no active alert with the same fingerprint exists.
+
+    Event-based alerts (Windows crash, hardware errors, app crashes) are not
+    managed by the condition-based evaluation loop.  They are opened here and
+    must be manually resolved by an operator after review.
+
+    Returns the alert_id of the new or existing alert, or None if the rule is
+    disabled.
+
+    De-duplication is based on ``fingerprint`` stored in the evidence JSON
+    rather than the (rule_id, host_id) unique index used for condition-based
+    alerts — multiple independent crash events on the same host use different
+    fingerprints.
+    """
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+
+    # Check the rule is enabled.
+    cursor = await db.execute(
+        "SELECT enabled, name FROM alert_rules WHERE id=?", (rule_id,)
+    )
+    rule_row = await cursor.fetchone()
+    if rule_row is None or not rule_row[0]:
+        return None
+
+    rule_name = rule_row[1]
+
+    # Deduplicate: check for an existing active/acknowledged alert with this
+    # fingerprint in its evidence JSON.  Event-based alerts store rule_id as NULL
+    # in the row to avoid triggering the (rule_id, host_id) unique partial index
+    # (which is designed for condition-based, one-active-per-rule-per-host
+    # behaviour).  The rule is tracked via the `code` column and evidence JSON.
+    cursor = await db.execute(
+        "SELECT id FROM alerts WHERE host_id=? "
+        "AND status IN ('active','acknowledged') "
+        "AND code=? "
+        "AND evidence LIKE ?",
+        (host_id, rule_id, f'%"fingerprint": "{fingerprint}"%'),
+    )
+    existing = await cursor.fetchone()
+    if existing:
+        logger.debug(
+            "event_alert_deduplicated rule=%s host=%s fingerprint=%s existing=%s",
+            rule_id, host_id, fingerprint, existing[0],
+        )
+        return existing[0]
+
+    alert_id = f"alert-{secrets.token_urlsafe(10)}"
+    evidence["fingerprint"] = fingerprint
+    evidence_json = json.dumps(evidence)
+
+    # rule_id is stored as NULL to avoid the unique partial index
+    # (rule_id, host_id) which is intended for condition-based rules only.
+    # The code column carries the rule_id for display and filtering.
+    await db.execute(
+        "INSERT INTO alerts(id, host_id, rule_id, severity, code, title, "
+        "description, status, value, threshold, evidence, created_at, fired_at, "
+        "last_evaluated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            alert_id, host_id, None, severity,  # rule_id=NULL: bypasses unique index
+            rule_id,                             # code = rule_id for reference
+            title,
+            description,
+            "active",
+            None,
+            None,
+            evidence_json,
+            now_ms, now_ms, now_ms,
+        ),
+    )
+
+    await append_event(
+        db,
+        event_type="alert.fired",
+        host_id=host_id,
+        alert_id=alert_id,
+        severity=severity,
+        summary=f"Alert fired: {rule_name} on {hostname}",
+        detail={"rule_id": rule_id, "evidence": evidence},
+        correlation_id=alert_id,
+        timestamp=now_ms,
+    )
+
+    logger.info(
+        "event_alert_fired alert_id=%s rule=%s host=%s severity=%s fingerprint=%s",
+        alert_id, rule_id, host_id, severity, fingerprint,
+    )
+    return alert_id

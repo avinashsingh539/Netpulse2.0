@@ -94,11 +94,11 @@ class Ingestor:
         enrollment mode (the mode only controls re-enrollment, not auth).
         Never logs credential values.
         """
-        headers = {"Content-Type": "application/json"}
-        agent_credential = getattr(self.config, "AGENT_CREDENTIAL", None)
-        if agent_credential:
-            headers["x-agent-token"] = agent_credential
-        return headers
+        agent_credential = getattr(self.config, "AGENT_CREDENTIAL", None) or ""
+        return {
+            "Content-Type": "application/json",
+            "x-agent-token": agent_credential,
+        }
 
     async def publish(self, batch: list[dict[str, Any]]) -> dict[str, Any] | None:
         """Publish a batch to the backend. Returns (accepted, batch_id) or None on failure."""

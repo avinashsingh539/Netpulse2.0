@@ -162,9 +162,20 @@ export class LiveDataSource implements DataSource {
     return res.data as Host;
   }
 
-  async getHostMetrics(hostId: string, metricId?: string, limit = 100) {
+  async getHostMetrics(
+    hostId: string,
+    metricId?: string,
+    limit = 100,
+    fromTs?: number,
+    toTs?: number,
+  ) {
     const res = await this.client.get(`/api/v2/hosts/${hostId}/metrics`, {
-      params: { metric_id: metricId, limit },
+      params: {
+        metric_id: metricId,
+        limit,
+        ...(fromTs !== undefined ? { from: fromTs } : {}),
+        ...(toTs !== undefined ? { to: toTs } : {}),
+      },
     });
     return res.data as MetricListResponse;
   }

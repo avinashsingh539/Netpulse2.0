@@ -93,7 +93,6 @@ export default function Events() {
   const [typeFilter, setTypeFilter] = useState('');
   const [severityFilter, setSeverityFilter] = useState('');
   const [offset, setOffset] = useState(0);
-  const [total, setTotal] = useState(0);
   const timerRef = useRef<number | null>(null);
 
   const refresh = useCallback(async () => {
@@ -110,8 +109,6 @@ export default function Events() {
       ]);
       setEvents(evs);
       setHosts(hostList);
-      // Fetch approximate total for pagination
-      setTotal(evs.length < PAGE_SIZE ? offset + evs.length : offset + PAGE_SIZE + 1);
       setError(null);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not load events');

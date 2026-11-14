@@ -17,6 +17,7 @@ from .collectors.network import NetworkCollector
 from .collectors.probes import ProbeCollector
 from .collectors.disk import DiskCollector
 from .collectors.processes import ProcessCollector
+from .collectors.windows_events import WindowsEventCollector
 
 
 class AgentState:
@@ -156,6 +157,7 @@ class Agent:
             "probes": ProbeCollector(self.config.AGENT_ID, self.logger),
             "disk": DiskCollector(self.config.AGENT_ID, self.logger),
             "processes": ProcessCollector(self.config.AGENT_ID, self.logger),
+            "windows_events": WindowsEventCollector(self.config.AGENT_ID, self.logger),
         }
 
         # Shared HTTP session used for process/inventory posts that bypass the
@@ -195,10 +197,22 @@ class Agent:
         self.scheduler.register_collector(
             "partitions", "partitions", max(self.config.DISK_INTERVAL, 60), "collect_partitions"
         )
+        # Windows Event collector — only runs on Windows; gracefully skips on other platforms.
+        win_events_interval = int(
+            getattr(self.config, "WIN_EVENTS_INTERVAL", 60)
+        )
+        self.scheduler.register_collector(
+            "windows_events", "windows_events", win_events_interval, "collect_windows_events"
+        )
 
         await self.scheduler.start()
         await self.ingestor.start()
         self.buffer.start_consumer(self.ingestor.publish)
+
+        # Load persisted Windows Event collector checkpoints from the backend so
+        # that after an agent restart we resume from the last known position rather
+        # than re-scanning the full 24-hour lookback window.
+        await self._load_win_event_checkpoints()
 
         # Start the periodic heartbeat task independently of metrics collection.
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
@@ -232,22 +246,267 @@ class Agent:
         await self._enqueue_metrics(self._collectors["disk"].collect())
 
     async def collect_processes(self) -> None:
-        """Publish process snapshots to /api/v2/processes (not the metric path)."""
-        for snapshot in self._collectors["processes"].collect():
+        """Publish process snapshots to /api/v2/processes (not the metric path).
+
+        Logs upload success and failure separately from collection success.
+        Raises on the first upload rejection so the scheduler can track upload
+        failures independently of collector failures.
+        """
+        snapshots = self._collectors["processes"].collect()
+        count = len(snapshots)
+        self.logger.debug("collect_processes collected=%d", count)
+        failures = 0
+        for snapshot in snapshots:
             snapshot["host_id"] = self.config.AGENT_ID
-            await self._post_json("/api/v2/processes", snapshot)
+            ok = await self._post_json("/api/v2/processes", snapshot)
+            if not ok:
+                failures += 1
+        if failures:
+            self.logger.warning(
+                "collect_processes upload_failures=%d/%d", failures, count
+            )
+            raise RuntimeError(
+                f"collect_processes: {failures}/{count} uploads failed"
+            )
+        self.logger.debug("collect_processes upload_ok count=%d", count)
 
     async def collect_interfaces(self) -> None:
-        """Publish interface inventory to /api/v2/interface."""
-        for record in self._collectors["network"].collect_interfaces():
+        """Publish interface inventory to /api/v2/interface.
+
+        Logs upload success and failure separately from collection success.
+        """
+        records = self._collectors["network"].collect_interfaces()
+        count = len(records)
+        self.logger.debug("collect_interfaces collected=%d", count)
+        failures = 0
+        for record in records:
             record["host_id"] = self.config.AGENT_ID
-            await self._post_json("/api/v2/interface", record)
+            ok = await self._post_json("/api/v2/interface", record)
+            if not ok:
+                failures += 1
+        if failures:
+            self.logger.warning(
+                "collect_interfaces upload_failures=%d/%d", failures, count
+            )
+            raise RuntimeError(
+                f"collect_interfaces: {failures}/{count} uploads failed"
+            )
+        self.logger.debug("collect_interfaces upload_ok count=%d", count)
 
     async def collect_partitions(self) -> None:
-        """Publish disk partition inventory to /api/v2/disk-partition."""
-        for record in self._collectors["disk"].collect_partitions():
+        """Publish disk partition inventory to /api/v2/disk-partition.
+
+        Logs upload success and failure separately from collection success.
+        """
+        records = self._collectors["disk"].collect_partitions()
+        count = len(records)
+        self.logger.debug("collect_partitions collected=%d", count)
+        failures = 0
+        for record in records:
             record["host_id"] = self.config.AGENT_ID
-            await self._post_json("/api/v2/disk-partition", record)
+            ok = await self._post_json("/api/v2/disk-partition", record)
+            if not ok:
+                failures += 1
+        if failures:
+            self.logger.warning(
+                "collect_partitions upload_failures=%d/%d", failures, count
+            )
+            raise RuntimeError(
+                f"collect_partitions: {failures}/{count} uploads failed"
+            )
+        self.logger.debug("collect_partitions upload_ok count=%d", count)
+
+    async def _load_win_event_checkpoints(self) -> None:
+        """Fetch persisted Windows Event collector checkpoints from the backend.
+
+        On a fresh install or when the server is unreachable, the checkpoint is
+        left as None so the agent falls back to the 24-hour default lookback.
+        Failures are non-fatal and do not block startup.
+        """
+        collector: WindowsEventCollector = self._collectors.get("windows_events")
+        if collector is None or not collector.is_supported():
+            return
+
+        import aiohttp
+
+        if self._http_session is None or self._http_session.closed:
+            return
+
+        headers = self._auth_headers()
+        url = (
+            f"{self.config.SERVER_URL.rstrip('/')}/api/v2/windows-events/checkpoint"
+            f"?host_id={self.config.AGENT_ID}"
+        )
+        try:
+            async with self._http_session.get(url, headers=headers) as response:
+                if response.status == 200:
+                    rows = await response.json()
+                    for row in rows:
+                        channel = row.get("channel")
+                        last_scan_at = row.get("last_scan_at")
+                        if channel and last_scan_at:
+                            collector.set_checkpoint(channel, int(last_scan_at))
+                            self.logger.info(
+                                "win_event_checkpoint_restored channel=%s last_scan_at=%d",
+                                channel, last_scan_at,
+                            )
+                elif response.status == 404:
+                    self.logger.debug(
+                        "win_event_checkpoint_not_found — first run, using default lookback"
+                    )
+                else:
+                    self.logger.debug(
+                        "win_event_checkpoint_fetch_skip http=%d", response.status
+                    )
+        except Exception as exc:
+            self.logger.debug(
+                "win_event_checkpoint_fetch_error error=%s — using default lookback", exc
+            )
+
+    async def _save_win_event_checkpoint(
+        self,
+        channel: str,
+        scan_time_ms: int,
+        last_event_time_ms: int | None = None,
+        last_record_id: int | None = None,
+    ) -> None:
+        """Persist a per-channel Windows Event collector checkpoint to the backend.
+
+        Non-fatal: a save failure is logged but does not abort the collection cycle.
+        """
+        payload = {
+            "host_id": self.config.AGENT_ID,
+            "channel": channel,
+            "last_scan_at": scan_time_ms,
+            "last_event_time": last_event_time_ms,
+            "last_record_id": last_record_id,
+        }
+        ok = await self._post_json("/api/v2/windows-events/checkpoint", payload)
+        if not ok:
+            self.logger.debug(
+                "win_event_checkpoint_save_failed channel=%s — will retry next cycle",
+                channel,
+            )
+
+    async def collect_windows_events(self) -> None:
+        """Collect Windows Event Log records and upload to the backend.
+
+        Runs on the scheduler.  On non-Windows platforms the collector
+        reports 'not_windows' and no data is uploaded.
+        Failures are logged but never stop CPU/memory/heartbeat collection.
+        """
+        collector: WindowsEventCollector = self._collectors["windows_events"]
+
+        if not collector.is_supported():
+            self.logger.debug("collect_windows_events: not supported on this platform")
+            return
+
+        try:
+            system_result = collector.collect_system_events()
+            app_result = collector.collect_application_events()
+            disk_result = collector.collect_physical_disk_health()
+
+            all_events = system_result.get("events", []) + app_result.get("events", [])
+
+            # Save checkpoints after every successful scan regardless of whether
+            # there were alertable events.  This prevents the agent from
+            # re-scanning the full lookback window on every restart.
+            scan_time_ms = system_result.get("scan_time_ms") or int(__import__("time").time() * 1000)
+            await self._save_win_event_checkpoint("System", scan_time_ms)
+            if app_result.get("scan_time_ms"):
+                await self._save_win_event_checkpoint(
+                    "Application", int(app_result["scan_time_ms"])
+                )
+
+            if not all_events and not disk_result.get("disks"):
+                self.logger.debug("collect_windows_events: no alertable events found")
+                return
+
+            # Build the upload payload.
+            events_payload = []
+            for ev in all_events:
+                record_id = ev.get("event_record_id") or ev.get("_raw_record_id")
+                time_str = ev.get("event_time_str") or ev.get("_raw_time") or ""
+                # Convert time string to epoch ms (best effort)
+                event_time_ms = self._parse_win_time(time_str)
+                if event_time_ms is None:
+                    import time as _time
+                    event_time_ms = int(_time.time() * 1000)
+
+                events_payload.append({
+                    "channel": ev.get("channel", "System"),
+                    "provider": ev.get("provider", ""),
+                    "event_id": int(ev.get("event_id") or 0),
+                    "event_record_id": int(record_id or 0),
+                    "level": ev.get("level"),
+                    "level_display": ev.get("level_display") or ev.get("LevelDisplayName"),
+                    "event_time_ms": event_time_ms,
+                    "message": (ev.get("message_excerpt") or "")[:2000],
+                    "raw_data": {
+                        "stop_code_hex": ev.get("stop_code_hex"),
+                        "stop_code_name": ev.get("stop_code_name"),
+                        "confidence": ev.get("confidence"),
+                        "Properties": ev.get("Properties") or ev.get("properties"),
+                        "app_name": ev.get("app_name"),
+                        "exception_code": ev.get("exception_code"),
+                    },
+                })
+
+            payload = {
+                "host_id": self.config.AGENT_ID,
+                "events": events_payload,
+                "disk_health": disk_result.get("disks") or [],
+            }
+
+            ok = await self._post_json("/api/v2/windows-events", payload)
+            if ok:
+                self.logger.info(
+                    "collect_windows_events uploaded events=%d disks=%d",
+                    len(events_payload),
+                    len(disk_result.get("disks") or []),
+                )
+            else:
+                self.logger.warning("collect_windows_events upload failed — will retry next cycle")
+
+        except Exception as exc:
+            self.logger.warning(
+                "collect_windows_events_error error=%s", exc, exc_info=False
+            )
+            # Never propagate — must not interfere with heartbeat/metric collection.
+
+    @staticmethod
+    def _parse_win_time(time_str: str) -> int | None:
+        """Parse a Windows event time string to epoch milliseconds."""
+        from datetime import datetime, timezone
+        for fmt in (
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S.%f",
+            "%m/%d/%Y %I:%M:%S %p",
+            "%Y-%m-%d %H:%M:%S",
+        ):
+            try:
+                dt = datetime.strptime(time_str.strip(), fmt).replace(tzinfo=timezone.utc)
+                return int(dt.timestamp() * 1000)
+            except (ValueError, AttributeError):
+                continue
+        return None
+
+    def _auth_headers(self) -> dict[str, str]:
+        """Return HTTP headers with the agent credential for authenticated requests.
+
+        Always reads the credential from the CredentialStore so that a credential
+        loaded after startup (or rotated) is picked up without a restart.
+        Falls back to the config value that _prepare_credentials() may have set.
+        Never logs the credential value.
+        """
+        token = self.credential_store.get_credential() or self.config.AGENT_CREDENTIAL or ""
+        if not token:
+            self.logger.warning(
+                "auth_headers: no credential available for %s — requests will be rejected (401). "
+                "Ensure the agent has been enrolled.",
+                self.config.AGENT_ID,
+            )
+        return {"x-agent-token": token, "Content-Type": "application/json"}
 
     async def _post_json(self, path: str, payload: dict, max_attempts: int = 3) -> bool:
         """POST a JSON payload to the V2 API with per-attempt retry.
@@ -256,6 +515,9 @@ class Agent:
         are retried up to ``max_attempts`` times with simple linear backoff.
         Returns True if the server accepted the payload (2xx), False otherwise.
         Never raises.
+
+        A 401 response is never retried — it is treated as a hard authentication
+        failure and a clear diagnostic is emitted.
         """
         import aiohttp
 
@@ -263,10 +525,7 @@ class Agent:
             self.logger.warning("post_json_skip path=%s reason=no_session", path)
             return False
 
-        headers = {
-            "x-agent-token": self.config.AGENT_CREDENTIAL or "",
-            "Content-Type": "application/json",
-        }
+        headers = self._auth_headers()
         url = f"{self.config.SERVER_URL.rstrip('/')}{path}"
 
         for attempt in range(max_attempts):
@@ -280,13 +539,23 @@ class Agent:
                             path, response.status, attempt,
                         )
                         return True
-                    # 4xx are not retryable (bad payload / auth).
                     text = await response.text()
+                    if response.status == 401:
+                        self.logger.error(
+                            "post_json_auth_failure path=%s http=401 — "
+                            "credential rejected by server. Check enrollment for %s.",
+                            path, self.config.AGENT_ID,
+                        )
+                        # Authentication failures are not transient — do not retry.
+                        return False
+                    # Other 4xx/5xx — not retryable for 4xx.
                     self.logger.warning(
                         "post_json_rejected path=%s http=%d body=%s",
                         path, response.status, text[:200],
                     )
-                    return False
+                    if response.status < 500:
+                        return False
+                    # 5xx may be transient; fall through to retry.
             except (aiohttp.ServerDisconnectedError, aiohttp.ClientConnectionError, asyncio.TimeoutError) as exc:
                 self.logger.warning(
                     "post_json_transient path=%s attempt=%d/%d error=%s",
@@ -328,10 +597,7 @@ class Agent:
                     await asyncio.sleep(1)
                     continue
 
-                headers = {
-                    "x-agent-token": self.config.AGENT_CREDENTIAL or "",
-                    "Content-Type": "application/json",
-                }
+                headers = self._auth_headers()
                 url = (
                     f"{self.config.SERVER_URL.rstrip('/')}"
                     f"/api/v2/heartbeat/{self.config.AGENT_ID}"

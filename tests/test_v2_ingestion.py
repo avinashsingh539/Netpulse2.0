@@ -49,6 +49,25 @@ def setup_database():
         pass
 
 
+@pytest.fixture(autouse=True)
+def reset_rate_limit_store():
+    """Clear the in-process rate-limit store before every test.
+
+    The store is a module-level dict in server.main_v2.  Across a full pytest
+    session many tests call POST /api/v2/enroll, which shares the same
+    testclient IP ("testclient").  Without a reset the counter exceeds
+    RATE_LIMIT_MAX_REQUESTS (10) and later tests receive 429 errors.
+
+    This fixture resets only the in-memory test state — it does not modify
+    production rate-limiting logic or any database record.
+    """
+    import server.main_v2 as main_v2
+    main_v2._rate_limit_store.clear()
+    yield
+    # Leave the store clear after the test so the next test starts fresh.
+    main_v2._rate_limit_store.clear()
+
+
 @pytest.fixture
 def client():
     return TestClient(app)
@@ -476,3 +495,229 @@ class TestHeartbeat:
 
         # last_seen must be non-decreasing across repeated heartbeats.
         assert seen_values == sorted(seen_values), f"last_seen went backwards: {seen_values}"
+
+
+class TestHistoricalMetrics:
+    """Regression tests for historical chart data: time-range queries, ordering,
+    offline-host retention, and epoch-millisecond timestamp consistency."""
+
+    @pytest.fixture(autouse=True)
+    def disable_rate_limit(self, monkeypatch):
+        import server.main_v2 as main_v2
+        monkeypatch.setattr(main_v2, "rate_limit", lambda *_args, **_kwargs: True)
+
+    def _ingest(self, client, host_id: str, credential: str, points: list[dict]):
+        """Helper to ingest a list of metric points."""
+        response = client.post(
+            "/api/v2/ingest",
+            json={"host_id": host_id, "points": points},
+            headers={"x-agent-token": credential},
+        )
+        assert response.status_code == 202, response.text
+
+    def test_online_host_with_current_samples(self, client, enrolled_host):
+        """An online host returns recent samples in the default query."""
+        host_id = enrolled_host["host_id"]
+        credential = enrolled_host["credential"]
+        now = int(time.time() * 1000)
+
+        self._ingest(client, host_id, credential, [
+            {"metric_id": "cpu.total", "value": 55.0, "unit": "percent", "timestamp": now - 10_000},
+            {"metric_id": "cpu.total", "value": 60.0, "unit": "percent", "timestamp": now - 5_000},
+            {"metric_id": "cpu.total", "value": 65.0, "unit": "percent", "timestamp": now},
+        ])
+
+        response = client.get(f"/api/v2/hosts/{host_id}/metrics?metric_id=cpu.total&limit=100")
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data["points"]) >= 3
+
+        # Points must be returned in chronological order (oldest first).
+        timestamps = [p["timestamp"] for p in data["points"]]
+        assert timestamps == sorted(timestamps), "Points must be chronological"
+
+    def test_offline_host_retains_historical_samples(self, client, enrolled_host):
+        """Stopping the agent must NOT remove its historical metric samples from the DB."""
+        host_id = enrolled_host["host_id"]
+        credential = enrolled_host["credential"]
+        now = int(time.time() * 1000)
+
+        # Ingest samples "from before the agent went offline".
+        self._ingest(client, host_id, credential, [
+            {"metric_id": "mem.used_pct", "value": 62.0, "unit": "percent", "timestamp": now - 90_000},
+            {"metric_id": "mem.used_pct", "value": 63.5, "unit": "percent", "timestamp": now - 60_000},
+        ])
+
+        # Mark the host offline (simulates what the evaluator does after timeout).
+        patch_resp = client.patch(
+            f"/api/v2/hosts/{host_id}",
+            json={"status": "offline"},
+            headers={"x-dashboard-token": "test-dashboard-token"},
+        )
+        # Accept 200 (patched) or 403/404 if dashboard token not wired — just check samples.
+
+        # The historical samples must still be retrievable regardless of host status.
+        response = client.get(f"/api/v2/hosts/{host_id}/metrics?metric_id=mem.used_pct&limit=100")
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data["points"]) >= 2
+        values = [p["value"] for p in data["points"]]
+        assert 62.0 in values
+        assert 63.5 in values
+
+    def test_time_range_query_includes_historical_samples(self, client, enrolled_host):
+        """from/to query params must return only samples in the specified range."""
+        host_id = enrolled_host["host_id"]
+        credential = enrolled_host["credential"]
+        now = int(time.time() * 1000)
+
+        # Three points: one "current", one "30 min ago", one "3 h ago".
+        ts_current = now
+        ts_30min = now - 30 * 60_000
+        ts_3h = now - 3 * 60 * 60_000
+
+        self._ingest(client, host_id, credential, [
+            {"metric_id": "disk.used_pct", "value": 10.0, "unit": "percent", "timestamp": ts_3h},
+            {"metric_id": "disk.used_pct", "value": 20.0, "unit": "percent", "timestamp": ts_30min},
+            {"metric_id": "disk.used_pct", "value": 30.0, "unit": "percent", "timestamp": ts_current},
+        ])
+
+        # Query with a 2-hour range: must return 2 points (current and 30 min), not 3 h old one.
+        from_2h = now - 2 * 60 * 60_000
+        response_2h = client.get(
+            f"/api/v2/hosts/{host_id}/metrics",
+            params={"metric_id": "disk.used_pct", "limit": 100, "from": from_2h, "to": now + 60_000},
+        )
+        assert response_2h.status_code == 200
+        pts_2h = response_2h.json()["points"]
+        values_2h = [p["value"] for p in pts_2h]
+        assert 20.0 in values_2h, "30-min-old sample must be in 2h range"
+        assert 30.0 in values_2h, "current sample must be in 2h range"
+        assert 10.0 not in values_2h, "3h-old sample must NOT be in 2h range"
+
+        # Query with a full range that includes all three.
+        response_all = client.get(
+            f"/api/v2/hosts/{host_id}/metrics",
+            params={"metric_id": "disk.used_pct", "limit": 100, "from": ts_3h - 1000, "to": now + 60_000},
+        )
+        assert response_all.status_code == 200
+        pts_all = response_all.json()["points"]
+        values_all = [p["value"] for p in pts_all]
+        assert 10.0 in values_all
+        assert 20.0 in values_all
+        assert 30.0 in values_all
+
+    def test_chronological_ordering(self, client, enrolled_host):
+        """Backend returns points oldest-first regardless of insertion order."""
+        host_id = enrolled_host["host_id"]
+        credential = enrolled_host["credential"]
+        now = int(time.time() * 1000)
+
+        # Insert in reverse chronological order.
+        self._ingest(client, host_id, credential, [
+            {"metric_id": "net.rx", "value": 300.0, "unit": "bytes_per_second", "timestamp": now},
+            {"metric_id": "net.rx", "value": 200.0, "unit": "bytes_per_second", "timestamp": now - 10_000},
+            {"metric_id": "net.rx", "value": 100.0, "unit": "bytes_per_second", "timestamp": now - 20_000},
+        ])
+
+        response = client.get(f"/api/v2/hosts/{host_id}/metrics?metric_id=net.rx&limit=100")
+        assert response.status_code == 200
+        pts = response.json()["points"]
+        net_pts = [p for p in pts if p["metric_id"] == "net.rx"]
+        ts_list = [p["timestamp"] for p in net_pts]
+        assert ts_list == sorted(ts_list), f"Points not sorted: {ts_list}"
+
+    def test_epoch_millisecond_timestamps(self, client, enrolled_host):
+        """Timestamps returned by the backend are epoch milliseconds (13-digit integer)."""
+        host_id = enrolled_host["host_id"]
+        credential = enrolled_host["credential"]
+        now_ms = int(time.time() * 1000)
+
+        self._ingest(client, host_id, credential, [
+            {"metric_id": "probe.latency", "value": 12.5, "unit": "milliseconds", "timestamp": now_ms},
+        ])
+
+        response = client.get(
+            f"/api/v2/hosts/{host_id}/metrics",
+            params={"metric_id": "probe.latency", "limit": 10, "from": now_ms - 5000, "to": now_ms + 5000},
+        )
+        assert response.status_code == 200
+        pts = response.json()["points"]
+        assert len(pts) >= 1
+        # Timestamp must be epoch milliseconds: > 1 trillion (13 digits for year ≥ 2001).
+        for p in pts:
+            assert p["timestamp"] > 1_000_000_000_000, \
+                f"Timestamp {p['timestamp']} is not epoch-milliseconds"
+
+    def test_limit_returns_newest_samples(self, client, enrolled_host):
+        """With limit=2 the backend must return the 2 most recent samples, not oldest.
+
+        Uses a narrow from/to window so earlier test data for this host does not
+        interfere (the shared database accumulates cpu.total points across tests).
+        """
+        host_id = enrolled_host["host_id"]
+        credential = enrolled_host["credential"]
+        # Use timestamps well in the future so no earlier test points fall in this window.
+        base = int(time.time() * 1000) + 10 * 60_000  # 10 min from now
+
+        self._ingest(client, host_id, credential, [
+            {"metric_id": "probe.latency", "value": 10.0, "unit": "milliseconds", "timestamp": base - 30_000},
+            {"metric_id": "probe.latency", "value": 20.0, "unit": "milliseconds", "timestamp": base - 20_000},
+            {"metric_id": "probe.latency", "value": 30.0, "unit": "milliseconds", "timestamp": base - 10_000},
+            {"metric_id": "probe.latency", "value": 40.0, "unit": "milliseconds", "timestamp": base},
+        ])
+
+        response = client.get(
+            f"/api/v2/hosts/{host_id}/metrics",
+            params={"metric_id": "probe.latency", "limit": 2, "from": base - 35_000, "to": base + 5_000},
+        )
+        assert response.status_code == 200
+        pts = response.json()["points"]
+        assert len(pts) == 2
+        values = {p["value"] for p in pts}
+        # The 2 newest must be 40 and 30, not 10 or 20.
+        assert 40.0 in values, f"Expected newest sample 40.0 in {values}"
+        assert 30.0 in values, f"Expected second-newest 30.0 in {values}"
+
+    def test_offline_host_with_samples_days_ago(self, client, enrolled_host):
+        """Samples inserted days ago remain queryable with appropriate from/to params."""
+        host_id = enrolled_host["host_id"]
+        credential = enrolled_host["credential"]
+        now = int(time.time() * 1000)
+        # Simulate a sample from 6 days ago.
+        old_ts = now - 6 * 24 * 60 * 60_000
+
+        self._ingest(client, host_id, credential, [
+            {"metric_id": "mem.used_pct", "value": 71.0, "unit": "percent", "timestamp": old_ts},
+        ])
+
+        # Query with 7-day range.
+        response = client.get(
+            f"/api/v2/hosts/{host_id}/metrics",
+            params={"metric_id": "mem.used_pct", "limit": 500, "from": now - 7 * 24 * 60 * 60_000, "to": now + 60_000},
+        )
+        assert response.status_code == 200
+        pts = response.json()["points"]
+        mem_pts = [p for p in pts if p["value"] == 71.0]
+        assert len(mem_pts) >= 1, "6-day-old sample must still be queryable with 7d range"
+
+    def test_no_samples_outside_range(self, client, enrolled_host):
+        """Querying a narrow range that excludes all samples returns an empty list."""
+        host_id = enrolled_host["host_id"]
+        credential = enrolled_host["credential"]
+        now = int(time.time() * 1000)
+
+        # Ingest a sample 2 hours ago.
+        self._ingest(client, host_id, credential, [
+            {"metric_id": "net.tx", "value": 500.0, "unit": "bytes_per_second", "timestamp": now - 2 * 60 * 60_000},
+        ])
+
+        # Query only the last 30 minutes: the 2h-old sample must NOT appear.
+        response = client.get(
+            f"/api/v2/hosts/{host_id}/metrics",
+            params={"metric_id": "net.tx", "limit": 100, "from": now - 30 * 60_000, "to": now + 60_000},
+        )
+        assert response.status_code == 200
+        pts = response.json()["points"]
+        net_tx_pts = [p for p in pts if p["metric_id"] == "net.tx" and p["value"] == 500.0]
+        assert len(net_tx_pts) == 0, "2h-old sample must not appear in a 30-min query"

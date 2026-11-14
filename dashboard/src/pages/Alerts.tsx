@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, Bell, BellOff, Check, ChevronDown, ChevronRight, Edit2, Plus, RefreshCw, Settings, Trash2, X } from 'lucide-react';
+import { AlertCircle, Bell, BellOff, Check, ChevronRight, Edit2, Plus, RefreshCw, Settings, Trash2, X } from 'lucide-react';
 import { liveDataSource } from '../data/api/client';
 import type { Alert, AlertRule, AlertRuleCreate, AlertSummary } from '../data/types';
 import { EmptyState, ErrorState, LoadingState, PageHeader, Panel, StatusBadge, formatTimestamp } from '../components/ui/PagePrimitives';
@@ -26,12 +26,27 @@ const OPERATORS: Record<string, string> = {
   gt: '>', gte: '≥', lt: '<', lte: '≤', eq: '=',
   heartbeat_missed: 'missed', missing: 'absent',
 };
-const CATEGORIES = ['availability', 'resource', 'network'];
+const CATEGORIES = [
+  'availability', 'resource', 'network',
+  'windows_os', 'application', 'hardware', 'storage', 'thermal', 'battery',
+];
 const SEVERITIES = ['info', 'warning', 'critical'];
 const METRIC_OPTIONS = [
   'cpu.total', 'mem.used_pct', 'disk.used_pct', 'net.rx', 'net.tx',
   'probe.latency', 'probe.loss',
 ];
+
+const CATEGORY_LABELS: Record<string, string> = {
+  availability: 'Availability',
+  resource: 'Resource',
+  network: 'Network',
+  windows_os: 'Windows OS',
+  application: 'Application',
+  hardware: 'Hardware',
+  storage: 'Storage',
+  thermal: 'Thermal',
+  battery: 'Battery',
+};
 
 // ── Alert detail panel ────────────────────────────────────────────────────────
 
@@ -56,6 +71,16 @@ function AlertDetail({ alert, onClose, onAck, onResolve, onSilence }: {
   const a = full ?? alert;
   const dur = a.created_at ? durationLabel(Date.now() - a.created_at) : '—';
   const isSilenced = a.silenced_until && a.silenced_until > Date.now();
+
+  // Parse evidence JSON if present
+  let evidence: Record<string, unknown> | null = null;
+  if ((a as any).evidence) {
+    try {
+      evidence = typeof (a as any).evidence === 'string'
+        ? JSON.parse((a as any).evidence)
+        : (a as any).evidence;
+    } catch { evidence = null; }
+  }
 
   return (
     <aside className="fixed inset-y-0 right-0 z-50 flex w-full max-w-[520px] flex-col border-l border-[var(--color-border)] bg-[var(--color-surface)] shadow-xl">
@@ -88,6 +113,100 @@ function AlertDetail({ alert, onClose, onAck, onResolve, onSilence }: {
             {a.acknowledged_by && <div><dt className="text-[var(--color-text-muted)]">Acked by</dt><dd className="mt-0.5">{a.acknowledged_by}</dd></div>}
             {isSilenced && <div className="col-span-2"><dt className="text-[var(--color-text-muted)]">Silenced until</dt><dd className="mt-0.5">{formatTimestamp(a.silenced_until!)}</dd></div>}
           </dl>
+
+          {/* Structured evidence section */}
+          {evidence && evidence.type === 'heartbeat_missed' && (
+            <Panel title="Heartbeat evidence">
+              <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
+                <div><dt className="text-[var(--color-text-muted)]">Last heartbeat</dt>
+                  <dd className="mt-0.5 font-mono">{evidence.last_heartbeat_ms ? formatTimestamp(evidence.last_heartbeat_ms as number) : 'never'}</dd></div>
+                <div><dt className="text-[var(--color-text-muted)]">Age at detection</dt>
+                  <dd className="mt-0.5 font-mono">{evidence.age_seconds != null ? `${String(evidence.age_seconds)}s` : '—'}</dd></div>
+                <div><dt className="text-[var(--color-text-muted)]">Configured timeout</dt>
+                  <dd className="mt-0.5 font-mono">{String(evidence.configured_timeout_seconds)}s</dd></div>
+                <div><dt className="text-[var(--color-text-muted)]">Detected at</dt>
+                  <dd className="mt-0.5 font-mono">{evidence.detected_at_ms ? formatTimestamp(evidence.detected_at_ms as number) : '—'}</dd></div>
+              </dl>
+              <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">
+                Assessment: This alert was triggered by a missed heartbeat. The root cause
+                (agent stopped, OS shutdown, network disconnect, OS unresponsive) cannot be
+                determined from a missed heartbeat alone.
+              </p>
+            </Panel>
+          )}
+
+          {evidence && evidence.type === 'windows_event' && (
+            <Panel title="Windows event evidence">
+              <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
+                <div><dt className="text-[var(--color-text-muted)]">Channel</dt><dd className="mt-0.5 font-mono">{String(evidence.channel ?? '—')}</dd></div>
+                <div><dt className="text-[var(--color-text-muted)]">Provider</dt><dd className="mt-0.5 font-mono break-all">{String(evidence.provider ?? '—')}</dd></div>
+                <div><dt className="text-[var(--color-text-muted)]">Event ID</dt><dd className="mt-0.5 font-mono">{String(evidence.event_id ?? '—')}</dd></div>
+                <div><dt className="text-[var(--color-text-muted)]">Record ID</dt><dd className="mt-0.5 font-mono">{String(evidence.event_record_id ?? '—')}</dd></div>
+                {!!evidence.stop_code_hex && <div className="col-span-2">
+                  <dt className="text-[var(--color-text-muted)]">Stop code</dt>
+                  <dd className="mt-0.5 font-mono font-semibold text-[var(--color-critical)]">
+                    {String(evidence.stop_code_hex)} — {String(evidence.stop_code_name ?? 'unknown')}
+                  </dd>
+                </div>}
+                <div><dt className="text-[var(--color-text-muted)]">Event time</dt>
+                  <dd className="mt-0.5">{evidence.event_time_ms ? formatTimestamp(evidence.event_time_ms as number) : '—'}</dd></div>
+                <div><dt className="text-[var(--color-text-muted)]">Detected at</dt>
+                  <dd className="mt-0.5">{evidence.detected_at_ms ? formatTimestamp(evidence.detected_at_ms as number) : '—'}</dd></div>
+                {!!evidence.confidence && <div className="col-span-2">
+                  <dt className="text-[var(--color-text-muted)]">Confidence</dt>
+                  <dd className="mt-0.5 font-mono">{String(evidence.confidence)}</dd>
+                </div>}
+                {!!evidence.app_name && <div>
+                  <dt className="text-[var(--color-text-muted)]">Application</dt>
+                  <dd className="mt-0.5 font-mono">{String(evidence.app_name)}</dd>
+                </div>}
+                {!!evidence.exception_code && <div>
+                  <dt className="text-[var(--color-text-muted)]">Exception code</dt>
+                  <dd className="mt-0.5 font-mono">{String(evidence.exception_code)}</dd>
+                </div>}
+              </dl>
+              <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">
+                Assessment: Evidence is sourced from actual Windows Event Log records uploaded
+                by the agent after system recovery. The root cause requires further investigation.
+              </p>
+            </Panel>
+          )}
+
+          {evidence && evidence.type === 'disk_health' && (() => {
+            const hs = String(evidence.health_status ?? 'unknown');
+            const relOk = !!evidence.reliability_supported;
+            return (
+              <Panel title="Disk health evidence">
+                <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
+                  <div><dt className="text-[var(--color-text-muted)]">Device</dt><dd className="mt-0.5 font-mono">{String(evidence.device_id ?? '—')}</dd></div>
+                  <div><dt className="text-[var(--color-text-muted)]">Model</dt><dd className="mt-0.5">{String(evidence.model ?? '—')}</dd></div>
+                  <div><dt className="text-[var(--color-text-muted)]">Health status</dt>
+                    <dd className={`mt-0.5 font-semibold ${hs === 'Unhealthy' ? 'text-[var(--color-critical)]' : 'text-[var(--color-warning)]'}`}>
+                      {hs}
+                    </dd></div>
+                  <div><dt className="text-[var(--color-text-muted)]">Op. status</dt><dd className="mt-0.5">{String(evidence.operational_status ?? '—')}</dd></div>
+                  <div><dt className="text-[var(--color-text-muted)]">Reliability data</dt>
+                    <dd className="mt-0.5">{relOk ? 'Supported' : 'Not available from this hardware/driver'}</dd></div>
+                  {evidence.uncorrected_read_errors != null && <div>
+                    <dt className="text-[var(--color-text-muted)]">Uncorrected reads</dt>
+                    <dd className="mt-0.5 font-mono">{String(evidence.uncorrected_read_errors)}</dd>
+                  </div>}
+                  {evidence.uncorrected_write_errors != null && <div>
+                    <dt className="text-[var(--color-text-muted)]">Uncorrected writes</dt>
+                    <dd className="mt-0.5 font-mono">{String(evidence.uncorrected_write_errors)}</dd>
+                  </div>}
+                  {evidence.temperature != null && <div>
+                    <dt className="text-[var(--color-text-muted)]">Temperature</dt>
+                    <dd className="mt-0.5 font-mono">{String(evidence.temperature)}°C</dd>
+                  </div>}
+                  {evidence.wear != null && <div>
+                    <dt className="text-[var(--color-text-muted)]">Wear</dt>
+                    <dd className="mt-0.5 font-mono">{String(evidence.wear)}%</dd>
+                  </div>}
+                </dl>
+              </Panel>
+            );
+          })()}
 
           {a.status !== 'resolved' && (
             <div className="flex flex-wrap gap-2">
@@ -245,6 +364,7 @@ export default function Alerts() {
   const [summary, setSummary] = useState<AlertSummary | null>(null);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('active');
   const [severityFilter, setSeverityFilter] = useState('all');
+  const [categoryFilter, setCategoryFilter] = useState('all');
   const [search, setSearch] = useState('');
   const [selectedAlert, setSelectedAlert] = useState<Alert | null>(null);
   const [editRule, setEditRule] = useState<AlertRule | null | undefined>(undefined); // undefined=closed, null=new
@@ -336,6 +456,7 @@ export default function Alerts() {
   const filtered = alerts.filter(a => {
     if (search && !a.title.toLowerCase().includes(search.toLowerCase()) &&
         !a.host_id.toLowerCase().includes(search.toLowerCase())) return false;
+    if (categoryFilter !== 'all' && (a as any).category && (a as any).category !== categoryFilter) return false;
     return true;
   });
 
@@ -422,6 +543,11 @@ export default function Alerts() {
               <option value="warning">Warning</option>
               <option value="info">Info</option>
             </select>
+            <select value={categoryFilter} onChange={e => setCategoryFilter(e.target.value)}
+              className="h-8 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-3 text-xs">
+              <option value="all">All categories</option>
+              {CATEGORIES.map(c => <option key={c} value={c}>{CATEGORY_LABELS[c] ?? c}</option>)}
+            </select>
             <span className="ml-auto text-xs text-[var(--color-text-muted)]">{filtered.length} alert{filtered.length !== 1 ? 's' : ''}</span>
           </div>
 
@@ -482,9 +608,9 @@ export default function Alerts() {
                         <p className="font-medium">{r.name}</p>
                         {r.description && <p className="mt-0.5 text-[10px] text-[var(--color-text-muted)]">{r.description}</p>}
                       </td>
-                      <td className="px-3 py-3 capitalize">{r.category}</td>
-                      <td className="px-3 py-3 font-mono">
-                        {r.metric_id ? `${r.metric_id} ${OPERATORS[r.operator] ?? r.operator} ${r.threshold}` : r.operator}
+                      <td className="px-3 py-3">{CATEGORY_LABELS[r.category] ?? r.category}</td>
+                      <td className="px-3 py-3 font-mono text-[10px]">
+                        {r.metric_id ? `${r.metric_id} ${OPERATORS[r.operator] ?? r.operator} ${r.threshold}` : r.operator === 'event_based' ? 'event-based' : r.operator}
                       </td>
                       <td className={`px-3 py-3 font-semibold uppercase text-[10px] tracking-wide ${severityColor(r.severity)}`}>{r.severity}</td>
                       <td className="px-3 py-3">

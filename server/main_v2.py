@@ -80,7 +80,10 @@ from server.schemas_v2 import (
     VALID_METRIC_IDS, COUNTER_METRIC_IDS,
     VALID_STATUSES,
 )
-from server.alert_engine import AlertEngine, seed_default_rules, append_event, record_host_event
+from server.alert_engine import (
+    AlertEngine, seed_default_rules, append_event, record_host_event,
+    open_event_based_alert,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # Retention policy (days)
@@ -1723,5 +1726,515 @@ async def count_events(
     cursor = await db.execute("SELECT COUNT(*) FROM events" + where_sql, tuple(params))
     row = await cursor.fetchone()
     return {"count": row[0] if row else 0}
+
+
+
+# ===========================================================================
+# Windows Event Ingest API
+# ===========================================================================
+
+class WindowsEventRecord(BaseModel):
+    """A single Windows Event Log record uploaded by an agent."""
+    channel: str                        # e.g. 'System', 'Application'
+    provider: str
+    event_id: int
+    event_record_id: int
+    level: int | None = None
+    level_display: str | None = None
+    event_time_ms: int                  # UTC epoch ms of original Windows event
+    message: str | None = None
+    raw_data: dict | None = None        # arbitrary event properties
+
+
+class WindowsEventBatch(BaseModel):
+    """Batch of Windows Event records uploaded by an agent."""
+    host_id: str
+    events: list[WindowsEventRecord]
+    disk_health: list[dict] | None = None   # from Get-PhysicalDisk
+
+
+@app.post("/api/v2/windows-events", status_code=status.HTTP_202_ACCEPTED)
+async def ingest_windows_events(
+    payload: WindowsEventBatch,
+    x_agent_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Accept a batch of Windows Event Log records from an enrolled agent.
+
+    Security:
+    - Requires a valid per-device agent credential.
+    - The dashboard never queries remote Windows event logs directly.
+    - Only enrolled agents may upload events for their own host_id.
+    - Events are classified server-side before alert creation.
+    - No arbitrary PowerShell from this endpoint — agents run fixed local queries.
+
+    Deduplication:
+    - Each event is identified by fingerprint = sha256(host_id:channel:provider:record_id).
+    - Duplicate uploads (after agent restart / reconnect) are silently dropped.
+    - Windows crash alerts persist after host recovery — they must be manually resolved.
+    """
+    if not x_agent_token:
+        raise HTTPException(status_code=401, detail="agent authentication required")
+    credential_ok = await validate_device_credential(payload.host_id, x_agent_token, db)
+    if not credential_ok:
+        raise HTTPException(status_code=401, detail="invalid device credential")
+
+    cursor = await db.execute(
+        "SELECT host_id, hostname FROM hosts WHERE host_id=?", (payload.host_id,)
+    )
+    host_row = await cursor.fetchone()
+    if host_row is None:
+        raise HTTPException(status_code=404, detail="Host not found")
+
+    host_id = host_row[0]
+    hostname = host_row[1]
+    now_ms = int(time.time() * 1000)
+
+    inserted = 0
+    duplicate = 0
+    alerts_created: list[str] = []
+
+    import hashlib, json as _json
+
+    for ev in payload.events:
+        # Build a stable fingerprint for deduplication.
+        fp_raw = f"{host_id}:{ev.channel}:{ev.provider}:{ev.event_record_id}"
+        fingerprint = hashlib.sha256(fp_raw.encode()).hexdigest()[:32]
+
+        # Check for existing record with this fingerprint.
+        cursor = await db.execute(
+            "SELECT id FROM windows_events WHERE fingerprint=?", (fingerprint,)
+        )
+        if await cursor.fetchone():
+            duplicate += 1
+            continue
+
+        raw_data_json = _json.dumps(ev.raw_data) if ev.raw_data else None
+
+        await db.execute(
+            "INSERT INTO windows_events"
+            "(host_id, fingerprint, channel, provider, event_id, event_record_id, "
+            "level, level_display, event_time, detected_at, message, raw_data) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                host_id, fingerprint, ev.channel, ev.provider, ev.event_id,
+                ev.event_record_id, ev.level, ev.level_display,
+                ev.event_time_ms, now_ms,
+                (ev.message or "")[:4000],
+                raw_data_json,
+            ),
+        )
+        inserted += 1
+
+        # Classify and create alerts for Windows OS crash events.
+        alert_id = await _process_windows_event_for_alerts(
+            db, host_id, hostname, ev, fingerprint, now_ms
+        )
+        if alert_id:
+            alerts_created.append(alert_id)
+            # Update windows_events row with the linked alert_id.
+            await db.execute(
+                "UPDATE windows_events SET alert_id=? WHERE fingerprint=?",
+                (alert_id, fingerprint),
+            )
+
+    # Process disk health reports if included.
+    disk_alerts: list[str] = []
+    if payload.disk_health:
+        disk_alerts = await _process_disk_health(
+            db, host_id, hostname, payload.disk_health, now_ms
+        )
+        alerts_created.extend(disk_alerts)
+
+    await db.commit()
+
+    logger.info(
+        "windows_events_ingest host=%s inserted=%d duplicate=%d alerts=%d",
+        host_id, inserted, duplicate, len(alerts_created),
+    )
+
+    return {
+        "accepted": True,
+        "host_id": host_id,
+        "inserted": inserted,
+        "duplicate": duplicate,
+        "alerts_created": alerts_created,
+    }
+
+
+async def _process_windows_event_for_alerts(
+    db,
+    host_id: str,
+    hostname: str,
+    ev,
+    fingerprint: str,
+    now_ms: int,
+) -> str | None:
+    """Create an alert for a classified Windows event if warranted.
+
+    Returns alert_id or None.
+    """
+    provider = ev.provider
+    event_id = ev.event_id
+    message = (ev.message or "")[:2000]
+
+    # Map provider+event_id to classification.
+    # Uses the same logic as the agent-side classify_* functions.
+    alert_type = None
+    rule_id = None
+    severity = None
+    evidence: dict = {
+        "type": "windows_event",
+        "channel": ev.channel,
+        "provider": provider,
+        "event_id": event_id,
+        "event_record_id": ev.event_record_id,
+        "event_time_ms": ev.event_time_ms,
+        "detected_at_ms": now_ms,
+        "fingerprint": fingerprint,
+    }
+
+    # --- Bugcheck events ---
+    if provider == "Microsoft-Windows-Kernel-Power" and event_id == 41:
+        import re
+        props = (ev.raw_data or {}).get("Properties", "")
+        props_list = str(props).split("|") if props else []
+        bugcheck_raw = props_list[1] if len(props_list) > 1 else None
+        if bugcheck_raw is None:
+            # Try to find in message
+            m = re.search(r"BugcheckCode[:\s]+(\d+)", message)
+            bugcheck_raw = m.group(1) if m else None
+
+        from server.alert_engine import _fmt_epoch_ms
+        from agent_v2.collectors.windows_events import normalize_bugcheck_code, lookup_bugcheck_name
+        code, code_hex = normalize_bugcheck_code(bugcheck_raw)
+        code_name = lookup_bugcheck_name(code)
+
+        if code and code != 0:
+            rule_id = "rule-win-bugcheck"
+            severity = "critical"
+            evidence.update({
+                "stop_code_raw": str(bugcheck_raw),
+                "stop_code_hex": code_hex,
+                "stop_code_name": code_name,
+                "confidence": "confirmed_bugcheck_kernel_power_41",
+            })
+            title = f"Windows system crash — {code_name}"
+            description = (
+                f"Kernel-Power Event 41 on {hostname}: stop code {code_hex} ({code_name}). "
+                f"Original event time: {_fmt_epoch_ms(ev.event_time_ms)}. "
+                f"Detected at: {_fmt_epoch_ms(now_ms)}."
+            )
+        else:
+            rule_id = "rule-win-unexpected-shutdown"
+            severity = "warning"
+            evidence["confidence"] = "dirty_shutdown_no_bugcheck"
+            title = "Unexpected Windows shutdown (Kernel-Power 41)"
+            description = (
+                f"Kernel-Power Event 41 on {hostname}: unexpected shutdown, no confirmed bugcheck. "
+                f"Original event time: {_fmt_epoch_ms(ev.event_time_ms)}."
+            )
+
+    elif provider == "EventLog" and event_id == 6008:
+        from server.alert_engine import _fmt_epoch_ms
+        rule_id = "rule-win-unexpected-shutdown"
+        severity = "warning"
+        evidence["confidence"] = "eventlog_6008"
+        title = "Unexpected Windows shutdown (EventLog 6008)"
+        description = (
+            f"EventLog 6008 on {hostname}: previous shutdown was unexpected. "
+            f"Original event time: {_fmt_epoch_ms(ev.event_time_ms)}."
+        )
+
+    elif provider == "WER-SystemErrorReporting" and event_id == 1001:
+        import re
+        from server.alert_engine import _fmt_epoch_ms
+        from agent_v2.collectors.windows_events import normalize_bugcheck_code, lookup_bugcheck_name
+        bc_match = re.search(
+            r"(?:BugcheckCode|stop code)[:\s]+0x([0-9A-Fa-f]+)",
+            message, re.IGNORECASE,
+        )
+        if bc_match:
+            code, code_hex = normalize_bugcheck_code("0x" + bc_match.group(1))
+        else:
+            code, code_hex = None, "unknown"
+        code_name = lookup_bugcheck_name(code)
+        rule_id = "rule-win-bugcheck"
+        severity = "critical"
+        evidence.update({
+            "stop_code_raw": bc_match.group(0) if bc_match else None,
+            "stop_code_hex": code_hex,
+            "stop_code_name": code_name,
+            "confidence": "wer_system_error_1001",
+        })
+        title = f"Windows system crash — {code_name}"
+        description = (
+            f"WER-SystemErrorReporting Event 1001 on {hostname}: "
+            f"stop code {code_hex} ({code_name}). "
+            f"Original event time: {_fmt_epoch_ms(ev.event_time_ms)}."
+        )
+
+    elif provider == "Application Error" and event_id == 1000:
+        from server.alert_engine import _fmt_epoch_ms
+        props = (ev.raw_data or {}).get("Properties", "")
+        props_list = str(props).split("|") if props else []
+        app_name = props_list[0] if props_list else "unknown"
+        exc_code = props_list[6] if len(props_list) > 6 else "unknown"
+        rule_id = "rule-app-crash"
+        severity = "warning"
+        evidence.update({
+            "app_name": app_name,
+            "exception_code": exc_code,
+        })
+        title = f"Application crash — {app_name}"
+        description = (
+            f"Application Error Event 1000 on {hostname}: {app_name} crashed "
+            f"with exception {exc_code}. "
+            f"Original event time: {_fmt_epoch_ms(ev.event_time_ms)}."
+        )
+
+    elif "WHEA" in provider:
+        from server.alert_engine import _fmt_epoch_ms
+        level = ev.level or 4
+        severity = "critical" if level <= 2 else "warning"
+        rule_id = "rule-whea-fatal" if severity == "critical" else "rule-whea-corrected"
+        confidence = "whea_fatal" if severity == "critical" else "whea_corrected"
+        evidence["confidence"] = confidence
+        title = f"WHEA hardware error ({confidence})"
+        description = (
+            f"WHEA-Logger Event {event_id} on {hostname} (level={level}). "
+            f"Original event time: {_fmt_epoch_ms(ev.event_time_ms)}."
+        )
+
+    if rule_id is None:
+        return None
+
+    return await open_event_based_alert(
+        db,
+        host_id=host_id,
+        hostname=hostname,
+        rule_id=rule_id,
+        title=title,
+        description=description,
+        severity=severity,
+        evidence=evidence,
+        fingerprint=fingerprint,
+        now_ms=now_ms,
+    )
+
+
+async def _process_disk_health(
+    db,
+    host_id: str,
+    hostname: str,
+    disks: list[dict],
+    now_ms: int,
+) -> list[str]:
+    """Create storage health alerts from disk health data.
+
+    Only creates alerts when HealthStatus is Warning or Unhealthy,
+    or when uncorrected read/write errors are present.  Does NOT create
+    fake health alerts when reliability data is unavailable.
+    """
+    from server.alert_engine import _fmt_epoch_ms
+    import hashlib, json as _json
+
+    alert_ids: list[str] = []
+
+    for disk in disks:
+        health = (disk.get("HealthStatus") or "Healthy").lower()
+        device_id = disk.get("DeviceId") or disk.get("FriendlyName") or "unknown"
+        model = disk.get("Model") or disk.get("FriendlyName") or "unknown"
+        reliability_supported = bool(disk.get("ReliabilitySupported"))
+
+        uncorrected_read = disk.get("ReadErrorsUncorrected") or 0
+        uncorrected_write = disk.get("WriteErrorsUncorrected") or 0
+
+        if health in ("warning", "unhealthy") or (
+            reliability_supported and (uncorrected_read or uncorrected_write)
+        ):
+            if health == "unhealthy" or uncorrected_read or uncorrected_write:
+                rule_id = "rule-disk-health-critical"
+                severity = "critical"
+            else:
+                rule_id = "rule-disk-health-warning"
+                severity = "warning"
+
+            fp_raw = f"{host_id}:disk:{device_id}:{health}"
+            fingerprint = hashlib.sha256(fp_raw.encode()).hexdigest()[:32]
+
+            evidence = {
+                "type": "disk_health",
+                "device_id": device_id,
+                "model": model,
+                "health_status": disk.get("HealthStatus"),
+                "operational_status": disk.get("OperationalStatus"),
+                "reliability_supported": reliability_supported,
+                "uncorrected_read_errors": uncorrected_read,
+                "uncorrected_write_errors": uncorrected_write,
+                "wear": disk.get("Wear"),
+                "power_on_hours": disk.get("PowerOnHours"),
+                "temperature": disk.get("Temperature"),
+                "detected_at_ms": now_ms,
+            }
+
+            title = f"Disk health {health} — {model}"
+            description = (
+                f"Physical disk '{model}' (DeviceId: {device_id}) on {hostname} "
+                f"reports HealthStatus={disk.get('HealthStatus')}. "
+                f"Reliability supported: {reliability_supported}. "
+                f"Uncorrected read errors: {uncorrected_read}, "
+                f"write errors: {uncorrected_write}. "
+                f"Detected: {_fmt_epoch_ms(now_ms)}."
+            )
+
+            alert_id = await open_event_based_alert(
+                db,
+                host_id=host_id,
+                hostname=hostname,
+                rule_id=rule_id,
+                title=title,
+                description=description,
+                severity=severity,
+                evidence=evidence,
+                fingerprint=fingerprint,
+                now_ms=now_ms,
+            )
+            if alert_id:
+                alert_ids.append(alert_id)
+
+    return alert_ids
+
+
+@app.get("/api/v2/windows-events")
+async def list_windows_events(
+    host_id: str | None = Query(default=None),
+    channel: str | None = Query(default=None),
+    provider: str | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> list[dict[str, Any]]:
+    """List ingested Windows Event Log records."""
+    require_dashboard_token(x_dashboard_token)
+    wheres: list[str] = []
+    params: list[Any] = []
+    if host_id:
+        wheres.append("w.host_id=?")
+        params.append(host_id)
+    if channel:
+        wheres.append("w.channel=?")
+        params.append(channel)
+    if provider:
+        wheres.append("w.provider=?")
+        params.append(provider)
+    where_sql = (" WHERE " + " AND ".join(wheres)) if wheres else ""
+    sql = (
+        "SELECT w.id, w.host_id, w.channel, w.provider, w.event_id, "
+        "w.event_record_id, w.level, w.level_display, w.event_time, "
+        "w.detected_at, w.message, w.alert_id, h.hostname "
+        "FROM windows_events w LEFT JOIN hosts h ON w.host_id=h.host_id"
+        + where_sql
+        + " ORDER BY w.event_time DESC LIMIT ? OFFSET ?"
+    )
+    params.extend([limit, offset])
+    cursor = await db.execute(sql, tuple(params))
+    return [dict(row) for row in await cursor.fetchall()]
+
+
+# ---------------------------------------------------------------------------
+# Windows Event collector checkpoint endpoints (durable checkpoint persistence)
+# ---------------------------------------------------------------------------
+
+class WindowsEventCheckpoint(BaseModel):
+    """Checkpoint payload from an agent after a successful scan."""
+    host_id: str
+    channel: str          # e.g. "System", "Application", "WHEA"
+    last_scan_at: int     # UTC epoch ms of the completed scan
+    last_event_time: int | None = None   # UTC epoch ms of newest event in scan
+    last_record_id: int | None = None    # newest Windows EventRecordID seen
+
+
+@app.post("/api/v2/windows-events/checkpoint", status_code=status.HTTP_200_OK)
+async def save_windows_event_checkpoint(
+    payload: WindowsEventCheckpoint,
+    x_agent_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Persist a per-channel Windows Event collector checkpoint for the agent.
+
+    Called by the agent after each successful collection cycle so that
+    after a restart the agent resumes from the last processed position
+    instead of re-scanning from the 24-hour default lookback.
+    """
+    if not x_agent_token:
+        raise HTTPException(status_code=401, detail="agent authentication required")
+    credential_ok = await validate_device_credential(payload.host_id, x_agent_token, db)
+    if not credential_ok:
+        raise HTTPException(status_code=401, detail="invalid device credential")
+
+    collector_name = f"windows_events:{payload.channel}"
+    now_ms = int(time.time() * 1000)
+
+    await db.execute(
+        """
+        INSERT INTO agent_collector_state
+            (host_id, collector_name, last_record_id, last_event_time, last_scan_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(host_id, collector_name) DO UPDATE SET
+            last_record_id = excluded.last_record_id,
+            last_event_time = excluded.last_event_time,
+            last_scan_at = excluded.last_scan_at,
+            scan_error = NULL
+        """,
+        (
+            payload.host_id,
+            collector_name,
+            payload.last_record_id,
+            payload.last_event_time,
+            payload.last_scan_at,
+        ),
+    )
+    await db.commit()
+    logger.debug(
+        "checkpoint_saved host=%s channel=%s last_scan_at=%d",
+        payload.host_id, payload.channel, payload.last_scan_at,
+    )
+    return {"saved": True, "host_id": payload.host_id, "channel": payload.channel}
+
+
+@app.get("/api/v2/windows-events/checkpoint")
+async def get_windows_event_checkpoints(
+    host_id: str = Query(...),
+    x_agent_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> list[dict[str, Any]]:
+    """Return persisted checkpoint state for all Windows Event channels on a host.
+
+    Called by the agent on startup to resume from the last known position.
+    """
+    if not x_agent_token:
+        raise HTTPException(status_code=401, detail="agent authentication required")
+    credential_ok = await validate_device_credential(host_id, x_agent_token, db)
+    if not credential_ok:
+        raise HTTPException(status_code=401, detail="invalid device credential")
+
+    cursor = await db.execute(
+        "SELECT collector_name, last_record_id, last_event_time, last_scan_at "
+        "FROM agent_collector_state "
+        "WHERE host_id=? AND collector_name LIKE 'windows_events:%'",
+        (host_id,),
+    )
+    rows = await cursor.fetchall()
+    return [
+        {
+            "channel": row["collector_name"].replace("windows_events:", "", 1),
+            "last_record_id": row["last_record_id"],
+            "last_event_time": row["last_event_time"],
+            "last_scan_at": row["last_scan_at"],
+        }
+        for row in rows
+    ]
 
 

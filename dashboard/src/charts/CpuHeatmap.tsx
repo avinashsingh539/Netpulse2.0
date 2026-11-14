@@ -145,7 +145,8 @@ const CpuHeatmap: React.FC<CpuHeatmapProps> = ({ data, height = 200 }) => {
         itemHeight: 80,
         inRange: { color: ['#1e3a2f', '#2FBF71', '#F5A524', '#F0524F'] },
         textStyle: { color: '#9AA6B8', fontSize: 9 },
-        formatter: (val: number) => `${val}%`,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        formatter: ((val: number) => `${val}%`) as any,
       },
       series: [
         {

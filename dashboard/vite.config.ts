@@ -19,9 +19,11 @@ export default defineConfig({
     host: '::',
     port: 5173,
     strictPort: true,
-    // Allow access via localhost, 127.0.0.1, and any LAN address without
-    // Vite's host-check middleware returning 403.
-    allowedHosts: 'all',
+    // allowedHosts is intentionally omitted (Vite default).
+    // Vite's default host validation allows localhost, 127.0.0.1, and LAN
+    // IP addresses, which covers all supported access paths.  Using a wildcard
+    // value would disable hostname validation entirely and expose the dev
+    // server to DNS-rebinding attacks.
     proxy: {
       '/api': {
         // All browser API calls go through Vite's server-side proxy to FastAPI.
