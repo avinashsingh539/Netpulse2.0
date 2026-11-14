@@ -38,3 +38,9 @@ tsconfig.tsbuildinfo
 playwright-report/
 test-results/
 (.venv)
+
+.bob/
+
+
+
+.env.example
