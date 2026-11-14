@@ -3,12 +3,15 @@
 Uses WAL mode, foreign keys, and consistent field names across all tables.
 Timestamps are stored as UTC epoch milliseconds (integer).
 """
+# Schema version history
+# v5: initial Phase 1.5 release
+# v6: alert_rules.metric_id made nullable (required for heartbeat/event-based rules)
 
 import aiosqlite
 import time
 from pathlib import Path
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -490,6 +493,67 @@ async def initialize(db_path: str) -> None:
                     await db.execute(
                         f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_sql}"
                     )
+
+        # Migration: make alert_rules.metric_id nullable.
+        # The original schema defined metric_id TEXT NOT NULL, which blocks
+        # inserting heartbeat_missed and event_based rules (metric_id is NULL).
+        # SQLite cannot ALTER COLUMN, so we use the table-rebuild pattern,
+        # guarded by checking the notnull flag in PRAGMA table_info.
+        cursor = await db.execute("PRAGMA table_info(alert_rules)")
+        col_info = {row[1]: row for row in await cursor.fetchall()}
+        metric_id_col = col_info.get("metric_id")
+        if metric_id_col is not None and metric_id_col[3] == 1:  # notnull == 1
+            # Rename existing table, recreate with nullable metric_id, copy data.
+            await db.execute("PRAGMA foreign_keys=OFF")
+            await db.execute(
+                "ALTER TABLE alert_rules RENAME TO alert_rules_old_v5"
+            )
+            await db.execute(
+                """
+                CREATE TABLE alert_rules (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT,
+                    category TEXT NOT NULL DEFAULT 'resource',
+                    metric_id TEXT,
+                    operator TEXT NOT NULL DEFAULT 'gt',
+                    threshold REAL NOT NULL DEFAULT 0,
+                    warn_threshold REAL,
+                    duration_seconds INTEGER NOT NULL DEFAULT 0,
+                    eval_window_seconds INTEGER NOT NULL DEFAULT 300,
+                    severity TEXT NOT NULL DEFAULT 'warning',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    scope TEXT NOT NULL DEFAULT 'all',
+                    scope_value TEXT,
+                    grace_period_seconds INTEGER NOT NULL DEFAULT 120,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+                """
+            )
+            await db.execute(
+                """
+                INSERT INTO alert_rules
+                    (id, name, description, category, metric_id, operator, threshold,
+                     warn_threshold, duration_seconds, eval_window_seconds, severity,
+                     enabled, scope, scope_value, grace_period_seconds,
+                     created_at, updated_at)
+                SELECT  id, name, description, category, metric_id, operator, threshold,
+                        warn_threshold, duration_seconds, eval_window_seconds, severity,
+                        enabled, scope, scope_value, grace_period_seconds,
+                        created_at, updated_at
+                FROM alert_rules_old_v5
+                """
+            )
+            await db.execute("DROP TABLE alert_rules_old_v5")
+            await db.execute("PRAGMA foreign_keys=ON")
+            # Recreate indexes after table rebuild.
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_alert_rules_enabled ON alert_rules(enabled)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_alert_rules_category ON alert_rules(category)"
+            )
 
         # Post-migration indexes (must run AFTER additive columns are added so
         # that the column they reference actually exists in older databases).
