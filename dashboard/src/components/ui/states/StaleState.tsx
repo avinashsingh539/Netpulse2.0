@@ -1,4 +1,5 @@
 ﻿import React from 'react';
+import { formatTime } from '../../../data/format';
 
 interface StaleStateProps {
   lastUpdated?: number | null;
@@ -10,7 +11,7 @@ export const StaleState: React.FC<StaleStateProps> = ({
   title = 'Data is stale',
 }) => {
   const lastUpdatedText = lastUpdated
-    ? `Last update: ${new Date(lastUpdated).toLocaleTimeString()}`
+    ? `Last update: ${formatTime(lastUpdated)}`
     : 'No updates received';
 
   return (

@@ -154,6 +154,16 @@ export default function DeviceDetail() {
             diskSamplesMissingMountpoint: missingMountpointCount,
         };
     }, [diskPoints]);
+    const latestDiskPoint = useMemo(() => {
+        let highest;
+        for (const series of diskSeriesPerPartition) {
+            const point = series.data.at(-1);
+            if (point && point.value !== null && (!highest || point.value > highest.value)) {
+                highest = { timestamp: point.timestamp, value: point.value };
+            }
+        }
+        return highest;
+    }, [diskSeriesPerPartition]);
     // latestValue is derived from ALL available points (not chart-range filtered)
     // so the KPI card stays meaningful even when the range has no points.
     const latestPoint = useCallback((metricId) => displayedPoints(metricId).at(-1), [displayedPoints]);
@@ -210,10 +220,10 @@ export default function DeviceDetail() {
         return _jsx(EmptyState, { title: "Host not found", description: "The requested host is not present in the V2 inventory." });
     const showOutOfRangeNotice = !anyPointsInRange && anyHistoricalPoints && !isHistoricalView;
     return _jsxs("div", { children: [_jsx("div", { className: "mb-4", children: _jsxs(Link, { to: "/devices", className: "inline-flex items-center gap-2 text-xs text-[var(--color-text-secondary)] hover:text-[var(--color-accent)]", children: [_jsx(ArrowLeft, { className: "h-3.5 w-3.5" }), "Back to hosts"] }) }), _jsx(PageHeader, { title: host.hostname, description: `${host.host_id}${host.last_ip ? ` · ${host.last_ip}` : ''}`, action: _jsxs("div", { className: "flex items-center gap-3", children: [isHistoricalView && (_jsxs("span", { className: "rounded bg-amber-500/15 px-2 py-1 text-[10px] font-medium text-amber-300", children: ["Historical view \u2014 ", _jsx("button", { className: "underline", onClick: () => setHistoricalFallback(null), children: "back to live" })] })), _jsx(StatusBadge, { status: host.status }), _jsxs("button", { onClick: () => void refresh(), className: "inline-flex items-center gap-2 rounded-md border border-[var(--color-border)] px-3 py-2 text-xs text-[var(--color-text-secondary)]", children: [_jsx(RefreshCw, { className: "h-3.5 w-3.5" }), "Refresh"] })] }) }), isOffline && (_jsxs("div", { className: "mb-4 rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-300", children: [_jsxs("span", { className: "font-medium", children: ["Host is ", host.status, "."] }), ' ', "Last telemetry received", ' ', _jsx("span", { className: "font-mono", children: formatTimestamp(host.last_seen) }), ".", ' ', "Historical charts show the most recently recorded samples."] })), error && _jsx("div", { className: "mb-4", children: _jsx(ErrorState, { message: `Refresh failed: ${error}`, onRetry: () => void refresh() }) }), _jsxs("div", { className: "mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4", children: [['cpu.total', 'mem.used_pct', 'disk.used_pct'].map((id, i) => {
-                        const label = ['CPU', 'Memory', 'Disk'][i];
+                        const label = id === DISK_METRIC_ID ? 'Disk (max)' : ['CPU', 'Memory'][i];
                         const unit = '%';
-                        const val = latestValue(id);
-                        const ts = latestPoint(id)?.timestamp;
+                        const val = id === DISK_METRIC_ID ? latestDiskPoint?.value : latestValue(id);
+                        const ts = id === DISK_METRIC_ID ? latestDiskPoint?.timestamp : latestPoint(id)?.timestamp;
                         return _jsx(KpiCard, { label: label, value: val, unit: unit, sampleTs: ts, isOffline: isOffline }, id);
                     }), _jsxs("div", { className: "panel", children: [_jsx("p", { className: "text-xs text-[var(--color-text-muted)]", children: "Last seen" }), _jsx("p", { className: "mt-2 text-sm", children: formatTimestamp(host.last_seen) }), isOffline && _jsx("p", { className: "mt-1 text-[10px] text-amber-400", children: "Offline / stale" })] })] }), _jsxs("div", { className: "mb-4 flex items-center gap-2 text-xs", children: [_jsx("span", { className: "text-[var(--color-text-muted)]", children: "Range:" }), RANGE_PRESETS.map((preset, index) => (_jsx("button", { onClick: () => selectPreset(index), className: `rounded px-2 py-1 border ${presetIndex === index && !isHistoricalView
                             ? 'border-[var(--color-accent)] text-[var(--color-accent)] bg-[var(--color-accent)]/10'

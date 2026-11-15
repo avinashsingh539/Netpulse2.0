@@ -36,6 +36,8 @@ npm run dev
 
 Open `http://localhost:5173`. For access from another computer on the LAN, open `http://<SERVER_LAN_IP>:5173`.
 
+Sign in with the same `NETPULSE_DASHBOARD_TOKEN` set in Terminal 1.
+
 ## 4. Allow LAN traffic (optional, run PowerShell as Administrator)
 
 ```powershell
@@ -101,11 +103,15 @@ Transfer the one-time token to the intended agent host over a trusted channel. D
 - If preserving an existing database, set `NETPULSE_DB_V2_PATH` to its full path before startup.
 - Stop the backend before making a manual SQLite file copy.
 - The schema migration adds missing columns and does not drop/recreate `process_snapshots`.
-- This ZIP intentionally does not include your local databases or credentials.
+- Git ignores local databases and agent credentials; keep separate backups of any existing data.
 
 ## Security boundary
 
-This is a trusted-LAN development setup. The current read APIs are not protected by a full dashboard user/session authorization layer, and the Vite dev server is not a production web server. Do not expose ports 8000/5173 to the public internet. Use HTTPS/TLS, access control, firewall restrictions, hardened secret management, and a production frontend deployment before wider use.
+This is a trusted-LAN staging/demo setup. Dashboard login does not protect every API: read endpoints are not covered by a full user/session authorization layer. The Vite dev server is not a production web server. Do not expose ports 8000/5173 to the public internet. Use HTTPS/TLS, access control, firewall restrictions, hardened secret management, and a production frontend deployment before wider use.
+
+The Settings page persists supported server settings. Its default display timezone is `Asia/Kolkata` (IST); timestamps remain stored as UTC instants and are converted only for display.
+
+Optional Windows JEA remote administration is disabled unless explicitly provisioned. The installer requires local administrator privileges and modifies WinRM/JEA configuration; its default WinRM transport enables unencrypted HTTP. Review [docs/JEA_Local_Test_Guide.md](./docs/JEA_Local_Test_Guide.md) before using it, and do not enable it on an untrusted network.
 
 ## Host status interpretation
 

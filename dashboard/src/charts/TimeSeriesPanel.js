@@ -1,6 +1,7 @@
 import { jsx as _jsx } from "react/jsx-runtime";
 import React, { useRef, useEffect, useMemo } from 'react';
 import * as echarts from 'echarts';
+import { formatTime } from '../data/format';
 const TimeSeriesPanel = ({ series, range, height = 300, thresholds = [], loading = false, error = null, emptyMessage = 'No data available', showLegend = false, }) => {
     // This ref is attached to the div that ECharts will own completely.
     const chartDivRef = useRef(null);
@@ -65,7 +66,7 @@ const TimeSeriesPanel = ({ series, range, height = 300, thresholds = [], loading
                     if (!params || params.length === 0)
                         return '';
                     const ts = params[0].value[0];
-                    const timeStr = new Date(ts).toLocaleTimeString(undefined, {
+                    const timeStr = formatTime(ts, {
                         hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit',
                     });
                     const parts = params.map((p) => {
@@ -89,7 +90,11 @@ const TimeSeriesPanel = ({ series, range, height = 300, thresholds = [], loading
                 // When range is provided, lock the axis so empty periods still show the frame.
                 ...(range ? { min: range.start, max: range.end } : {}),
                 axisLine: { lineStyle: { color: '#232C3A' } },
-                axisLabel: { color: '#9AA6B8', fontSize: 11 },
+                axisLabel: {
+                    color: '#9AA6B8',
+                    fontSize: 11,
+                    formatter: (value) => formatTime(Number(value), { hour12: false, hour: '2-digit', minute: '2-digit' }),
+                },
                 splitLine: { lineStyle: { color: 'rgba(35,44,58,0.5)' } },
             },
             yAxis: {

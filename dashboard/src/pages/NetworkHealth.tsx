@@ -6,6 +6,7 @@ import type {
   NetworkHealthResponse,
   SubnetInterfaceInventory,
 } from '../data/types';
+import { formatTimestamp } from '../data/format';
 import { EmptyState, ErrorState, LoadingState, PageHeader, Panel, StatusBadge } from '../components/ui/PagePrimitives';
 
 const rangeOptions = [
@@ -31,7 +32,7 @@ function measuredValue(measurement: NetworkHealthMeasurement | undefined, digits
 }
 
 function sampleTime(measurement: NetworkHealthMeasurement | undefined) {
-  return measurement ? new Date(measurement.timestamp).toLocaleString() : 'No sample';
+  return measurement ? formatTimestamp(measurement.timestamp) : 'No sample';
 }
 
 function buildSubnetSummaries(interfaces: NetworkHealthInterface[]) {

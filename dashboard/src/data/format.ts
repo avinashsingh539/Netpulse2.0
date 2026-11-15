@@ -3,12 +3,13 @@
 // Centralized formatting — UI components must not call toFixed() or format numbers directly.
 
 export const EM_DASH = '\u2014';
+export const DEFAULT_DISPLAY_TIMEZONE = 'Asia/Kolkata';
 
-let displayTimezone = 'UTC';
+let displayTimezone = DEFAULT_DISPLAY_TIMEZONE;
 let displayDateFormat = 'locale';
 
 export function configureDateDisplay(timezone: string, dateFormat: string) {
-  displayTimezone = timezone || 'local';
+  displayTimezone = timezone || DEFAULT_DISPLAY_TIMEZONE;
   displayDateFormat = dateFormat || 'locale';
 }
 
@@ -29,6 +30,7 @@ export function formatTimestamp(ms: number | null | undefined): string {
   const parts = new Intl.DateTimeFormat('en-US', {
     ...options,
     month: '2-digit',
+    day: '2-digit',
     hourCycle: 'h23',
   }).formatToParts(date);
   const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
@@ -41,12 +43,16 @@ export function formatTimestamp(ms: number | null | undefined): string {
   return `${year}-${month}-${day} ${time}`;
 }
 
-export function formatTime(ms: number | null | undefined): string {
+export function formatTime(
+  ms: number | null | undefined,
+  timeOptions?: Intl.DateTimeFormatOptions,
+): string {
   if (ms === null || ms === undefined) return EM_DASH;
   const options: Intl.DateTimeFormatOptions = {
     hour: '2-digit',
     minute: '2-digit',
-    second: '2-digit',
+    ...(timeOptions === undefined ? { second: '2-digit' } : {}),
+    ...timeOptions,
   };
   if (displayTimezone !== 'local') options.timeZone = displayTimezone;
   return new Date(ms).toLocaleTimeString(undefined, options);

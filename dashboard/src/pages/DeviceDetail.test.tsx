@@ -665,6 +665,7 @@ describe('DeviceDetail', () => {
     renderDeviceDetail();
     await screen.findByText('agent-local-01');
     await screen.findByText(/2 partition\(s\): C:, D:/);
+    expect(screen.getByText('Disk (max)').parentElement?.textContent).toContain('89.0%');
 
     const diskChart = screen.getAllByTestId('time-series')
       .find(element => element.getAttribute('data-series-names') === 'C:|D:');

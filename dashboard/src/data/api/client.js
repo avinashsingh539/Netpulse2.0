@@ -113,6 +113,28 @@ export class LiveDataSource {
         const res = await this.client.get('/api/v2/hosts');
         return res.data;
     }
+    async getRemoteHostState(hostId) {
+        const res = await this.client.get(`/api/v2/hosts/${encodeURIComponent(hostId)}/remote`);
+        return res.data;
+    }
+    async listRemoteJobs(hostId) {
+        const res = await this.client.get('/api/v2/remote/jobs', {
+            params: hostId ? { host_id: hostId } : undefined,
+        });
+        return res.data;
+    }
+    async listRemoteTerminalSessions(hostId) {
+        const res = await this.client.get('/api/v2/remote/terminal-sessions', {
+            params: hostId ? { host_id: hostId } : undefined,
+        });
+        return res.data;
+    }
+    async listRemoteHistory(hostId, limit = 200) {
+        const res = await this.client.get('/api/v2/remote/history', {
+            params: hostId ? { host_id: hostId, limit } : { limit },
+        });
+        return res.data;
+    }
     async getHost(id) {
         const res = await this.client.get(`/api/v2/hosts/${id}`);
         return res.data;
@@ -302,6 +324,29 @@ export class LiveDataSource {
     }
     async listLogEvents(hostId) {
         const res = await this.client.get(`/api/v2/hosts/${hostId}/logs`);
+        return res.data;
+    }
+    // JEA remote execution
+    async executeJEA(request) {
+        const res = await this.client.post('/api/v2/remote/execute', request);
+        return res.data;
+    }
+    async createJEASession(request) {
+        const res = await this.client.post('/api/v2/remote/sessions', request);
+        return res.data;
+    }
+    async executeInJEASession(request) {
+        const res = await this.client.post(`/api/v2/remote/sessions/${encodeURIComponent(request.session_id)}/execute`, request);
+        return res.data;
+    }
+    async closeJEASession(sessionId) {
+        const res = await this.client.delete(`/api/v2/remote/sessions/${encodeURIComponent(sessionId)}`);
+        return res.data;
+    }
+    async listJEASessions(hostId) {
+        const res = await this.client.get('/api/v2/remote/sessions', {
+            params: hostId ? { host_id: hostId } : undefined,
+        });
         return res.data;
     }
 }

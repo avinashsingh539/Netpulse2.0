@@ -28,6 +28,8 @@ npm run dev
 
 Open `http://localhost:5173`.
 
+Sign in with the `NETPULSE_DASHBOARD_TOKEN` configured in Terminal 1.
+
 ## 3. Issue a token and start the agent
 
 In Terminal 3, issue an enrollment token using `SERVER_SETUP_WINDOWS.md`, then:
@@ -57,6 +59,7 @@ $hostId = "agent-local-01"
 Invoke-RestMethod "http://127.0.0.1:8000/api/v2/hosts" | ConvertTo-Json -Depth 8
 Invoke-RestMethod "http://127.0.0.1:8000/api/v2/hosts/$hostId/metrics?metric_id=cpu.total" | ConvertTo-Json -Depth 8
 Invoke-RestMethod "http://127.0.0.1:8000/api/v2/hosts/$hostId/metrics?metric_id=mem.used_pct" | ConvertTo-Json -Depth 8
+Invoke-RestMethod "http://127.0.0.1:8000/api/v2/hosts/$hostId/metrics?metric_id=disk.used_pct" | ConvertTo-Json -Depth 8
 Invoke-RestMethod "http://127.0.0.1:8000/api/v2/hosts/$hostId/processes" | ConvertTo-Json -Depth 8
 Invoke-RestMethod "http://127.0.0.1:8000/api/v2/hosts/$hostId/interfaces" | ConvertTo-Json -Depth 8
 ```
@@ -75,14 +78,16 @@ The `process_snapshots` table must contain `threads`, `start_time`, and `cmdline
 
 - Overview shows the enrolled host and persisted KPI values.
 - Hosts page lists the host and current heartbeat state.
-- Host detail displays available CPU/memory/disk/network/latency series, latest processes, and interface inventory.
+- Host detail displays available CPU/memory/disk/network/latency series, latest processes, and interface inventory. The `Disk (max)` KPI should match the highest latest `disk.used_pct` value across mounted partitions; it may be empty until the first disk collection arrives.
 - Network health displays the latest persisted network/probe metric samples.
-- Alerts/events show persisted rows, or a truthful empty state when no alert has been produced.
+- Settings opens with the persisted timezone (`Asia/Kolkata` by default); confirm timestamps are displayed in IST. Changing a supported setting and saving should persist it across a refresh.
+- Alerts/events show evaluator-generated or event-based records, or a truthful empty state when no rule has fired.
+- Remote Management remains monitoring-only unless Windows JEA was separately provisioned and enabled. JEA is experimental and not covered by this baseline verification guide.
 - Diagnostics may be empty because the agent currently writes probe metric points; it does not automatically populate every diagnostics/probe-history table.
 
 ## 7. Disconnect/recovery check
 
-Press `Ctrl+C` in the agent terminal. Wait longer than the configured heartbeat timeout and refresh the host list. Start the agent again; it should reuse the saved credential and the server should receive new metrics/heartbeats. Host state is based on backend heartbeat processing and may require the stale/offline evaluation path to run; do not infer a physical network fault from a stale status alone.
+Press `Ctrl+C` in the agent terminal. Wait longer than the configured heartbeat timeout and refresh the host list. Start the agent again; it should reuse the saved credential and the server should receive new metrics/heartbeats. Host state is based on backend heartbeat processing; do not infer a physical network fault from a stale status alone.
 
 ## Test commands
 

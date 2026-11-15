@@ -27,7 +27,7 @@ def _fresh_config():
 def test_default_agent_id():
     """Default agent ID should be a sensible default."""
     config = _fresh_config()
-    assert config.AGENT_ID == "pc-dev-01"
+    assert config.AGENT_ID == "agent-local-01"
 
 
 def test_default_server_url():

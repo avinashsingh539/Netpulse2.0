@@ -1,6 +1,7 @@
 import { Fragment as _Fragment, jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { liveDataSource } from '../data/api/client';
+import { formatTimestamp } from '../data/format';
 import { EmptyState, ErrorState, LoadingState, PageHeader, Panel, StatusBadge } from '../components/ui/PagePrimitives';
 const rangeOptions = [
     { hours: 1, label: 'Last hour' },
@@ -24,7 +25,7 @@ function measuredValue(measurement, digits = 2) {
     return `${value}${unit ? ` ${unit}` : ''}`;
 }
 function sampleTime(measurement) {
-    return measurement ? new Date(measurement.timestamp).toLocaleString() : 'No sample';
+    return measurement ? formatTimestamp(measurement.timestamp) : 'No sample';
 }
 function buildSubnetSummaries(interfaces) {
     const summaries = new Map();

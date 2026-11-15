@@ -35,7 +35,7 @@ class TestIngestor:
             {"metric_id": "mem.used_pct", "value": 65.0, "unit": "percent", "timestamp": 1700000000000, "host_id": "test"},
         ]
         payload = ingestor.payload(points)
-        assert payload["host_id"] == "pc-dev-01"
+        assert payload["host_id"] == "agent-local-01"
         assert len(payload["points"]) == 2
         assert payload["points"][0]["metric_id"] == "cpu.total"
 

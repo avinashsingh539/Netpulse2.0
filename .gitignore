@@ -15,8 +15,11 @@ simtest.db
 simtest3.db
 
 .env
+.env.*
+!.env.example
 dist/
 build/
+node_modules/
 *.spec
 agent.err
 agent.out
@@ -31,6 +34,8 @@ test_output2.txt
 test_result.txt
 *.db-wal
 *.db-shm
+*.db-journal
+*.db
 *.log
 .server.log
 .netpulse_agent/
@@ -41,7 +46,3 @@ test-results/
 
 .bob/
 .kilo
-
-
-
-.env.example

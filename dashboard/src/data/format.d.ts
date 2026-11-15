@@ -1,7 +1,8 @@
 export declare const EM_DASH = "\u2014";
+export declare const DEFAULT_DISPLAY_TIMEZONE = "Asia/Kolkata";
 export declare function configureDateDisplay(timezone: string, dateFormat: string): void;
 export declare function formatTimestamp(ms: number | null | undefined): string;
-export declare function formatTime(ms: number | null | undefined): string;
+export declare function formatTime(ms: number | null | undefined, timeOptions?: Intl.DateTimeFormatOptions): string;
 export declare function formatRelativeTime(ms: number): string;
 export declare function fmtClock(ms: number | null | undefined): string;
 export declare function fmtRelative(ms: number | null | undefined): string;

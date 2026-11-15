@@ -1,5 +1,7 @@
 # NetPulse 2.0 — Audit and Verification Report
 
+> **Historical snapshot:** This report records an earlier audit of an uploaded ZIP in an isolated working copy. Its test results and point-in-time limitations are not claims about the current worktree. Subsequent work added persisted settings and IST display, fixed the per-partition Disk (max) KPI, and updated the dashboard; use the current [README](./README.md) and setup guides as the source of truth.
+
 ## Scope
 
 This report covers the uploaded `Netpulse-netpulse-v2.zip` source, audited and modified in a separate working copy. The original uploaded archive was not modified. No active user database was included in the uploaded archive or used for the end-to-end test; the verification run used a disposable temporary SQLite database.
@@ -42,7 +44,7 @@ This report covers the uploaded `Netpulse-netpulse-v2.zip` source, audited and m
 
 - Rewrote the README and Windows server/agent/manual test guides for the V2 entry points and local/LAN setup.
 - Corrected `.env.example` to identify it as a reference template rather than claiming the backend/agent automatically load the root `.env` file.
-- Documented the current operational boundaries: no automated retention-deletion worker, incomplete automated alert-rule evaluation, diagnostics/probe-result tables may remain empty, settings are informational, and the dev server/read APIs are for a trusted demo network.
+- Documented the operational boundaries observed in that historical snapshot: no automated retention-deletion worker, diagnostics/probe-result tables may remain empty, settings were informational at the time, and the dev server/read APIs were for a trusted demo network.
 
 ## Verification results
 

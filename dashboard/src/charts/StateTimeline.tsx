@@ -1,5 +1,6 @@
 ﻿import React from 'react';
 import * as echarts from 'echarts';
+import { formatTime } from '../data/format';
 
 export interface StateSegment {
   timestamp: number;
@@ -61,12 +62,12 @@ const StateTimeline: React.FC<StateTimelineProps> = ({ data, height = 100 }) => 
           const segment = params[0].data as [number, number, string];
           const status = segment[2];
           const color = STATUS_COLORS[status] || '#6B7789';
-          const start = new Date(segment[0]).toLocaleTimeString(undefined, {
+          const start = formatTime(segment[0], {
             hour12: false,
             hour: '2-digit',
             minute: '2-digit',
           });
-          const end = new Date(segment[1]).toLocaleTimeString(undefined, {
+          const end = formatTime(segment[1], {
             hour12: false,
             hour: '2-digit',
             minute: '2-digit',
@@ -80,7 +81,12 @@ const StateTimeline: React.FC<StateTimelineProps> = ({ data, height = 100 }) => 
         min: minTime,
         max: maxTime,
         axisLine: { lineStyle: { color: '#232C3A' } },
-        axisLabel: { color: '#9AA6B8', fontSize: 10 },
+        axisLabel: {
+          color: '#9AA6B8',
+          fontSize: 10,
+          formatter: (value: string | number) =>
+            formatTime(Number(value), { hour12: false, hour: '2-digit', minute: '2-digit' }),
+        },
         splitLine: { lineStyle: { color: 'rgba(35,44,58,0.3)' } },
       },
       yAxis: {

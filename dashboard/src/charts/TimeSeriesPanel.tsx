@@ -1,5 +1,6 @@
 import React, { useRef, useEffect, useMemo } from 'react';
 import * as echarts from 'echarts';
+import { formatTime } from '../data/format';
 
 interface TimeSeriesDataPoint {
   timestamp: number;
@@ -104,7 +105,7 @@ const TimeSeriesPanel: React.FC<TimeSeriesPanelProps> = ({
         formatter(params: any) {
           if (!params || params.length === 0) return '';
           const ts = params[0].value[0];
-          const timeStr = new Date(ts).toLocaleTimeString(undefined, {
+          const timeStr = formatTime(ts, {
             hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit',
           });
           const parts: string[] = params.map((p: any) => {
@@ -132,7 +133,12 @@ const TimeSeriesPanel: React.FC<TimeSeriesPanelProps> = ({
         // When range is provided, lock the axis so empty periods still show the frame.
         ...(range ? { min: range.start, max: range.end } : {}),
         axisLine: { lineStyle: { color: '#232C3A' } },
-        axisLabel: { color: '#9AA6B8', fontSize: 11 },
+        axisLabel: {
+          color: '#9AA6B8',
+          fontSize: 11,
+          formatter: (value: string | number) =>
+            formatTime(Number(value), { hour12: false, hour: '2-digit', minute: '2-digit' }),
+        },
         splitLine: { lineStyle: { color: 'rgba(35,44,58,0.5)' } },
       },
       yAxis: {

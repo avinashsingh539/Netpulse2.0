@@ -1,0 +1,91 @@
+﻿# NetPulseAdmin Session Configuration — PowerShell Just Enough Administration (JEA)
+#
+# Registers the NetPulseAdmin JEA endpoint on a Windows target.
+#
+# Registration (run as Administrator):
+#   Register-PSSessionConfiguration -Name NetPulseAdmin `
+#       -Path .\NetPulseAdmin.pssc `
+#       -RoleDefinitionFile .\NetPulseAdminRoleCapabilities.psrc `
+#       -Force
+#
+# To grant access to a specific account or group (run as Administrator):
+#   Set-PSSessionConfiguration -Name NetPulseAdmin -ShowSecurityDescriptorUI
+#   # or via SDDL:
+#   Set-PSSessionConfiguration -Name NetPulseAdmin -SecurityDescriptorSddl "O:BAG...D:(A;;RPWPCC;;;BA)"
+
+@{
+
+    # Schema version
+    SchemaVersion = '2.0'
+
+    # GUID for this session configuration
+    GUID = 'b2c3d4e5-f6a7-8901-bcde-f23456789012'
+
+    # Version
+    Version = '1.0'
+
+    # Display name and description
+    Description = 'NetPulse Restricted Administrator PowerShell (JEA) endpoint. Exposes only approved administrative functions.'
+    CompanyName = 'NetPulse'
+    Copyright = '(c) NetPulse 2.0. All rights reserved.'
+
+    # Role capability file — defines allowed commands
+    RoleDefinitions = @{
+        'NetPulseAdminRole' = @{ RoleCapabilityFile = '.\NetPulseAdminRoleCapabilities.psrc' }
+    }
+
+    # Everyone who can connect is mapped to the role
+    RoleDefinitionCommands = @{}
+
+    # Language mode — RestrictedLanguage blocks arbitrary script execution
+    LanguageMode = 'RestrictedLanguage'
+
+    # Session type
+    SessionType = 'Default'
+
+    # Transcription — enable PowerShell session transcripts for auditing
+    TranscriptDirectory = 'C:\ProgramData\NetPulse\Transcripts'
+    EnableTranscripting = $true
+
+    # Process startup and idle timeouts (seconds)
+    ProcessStartupTimeoutSeconds = 15
+    IdleTimeoutSec = 600
+    MaxIdleTimeoutSec = 1800
+
+    # Limit concurrent sessions per user
+    MaxConcurrentSessionsPerUser = 5
+
+    # Run as identity — constrained run-as account.
+    # For production, create a dedicated service account or use a virtual account.
+    # Example: RunAsVirtualAccount = 'NetPulseJEA'
+    # RunAsVirtualAccount = 'NetPulseJEA'
+
+    # Security: only allow access from specific principals (configured at registration)
+    # The access control is applied via the session configuration's security descriptor.
+
+    # PowerShell modules to import — none by default; only the functions in the
+    # role capability are available. No arbitrary module loading.
+    ModulesToImport = @()
+
+    # Variables — none exposed
+    Variables = @{}
+
+    # Aliases — none
+    Aliases = @{}
+
+    # Scripts — none
+    Scripts = @{}
+
+    # Functions to export — handled by role capability
+    FunctionsToExport = @{}
+
+    # Cmdlets to export — handled by role capability
+    CmdletsToExport = @{}
+
+    # Providers to export — none
+    ProvidersToExport = @{}
+
+    # Execution policy
+    ExecutionPolicy = 'Restricted'
+
+}

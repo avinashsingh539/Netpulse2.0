@@ -1,0 +1,344 @@
+﻿# NetPulseAdmin Role Capability — PowerShell Just Enough Administration (JEA)
+#
+# Defines the exact set of administrative commands exposed through the
+# NetPulse Restricted Administrator PowerShell (JEA) endpoint. Only functions
+# explicitly listed here are exposed. RestrictedLanguage mode blocks all other
+# PowerShell language features and arbitrary script execution.
+
+@RoleDefinition = @{
+
+    GUID = 'a1b2c3d4-e5f6-7890-abcd-ef1234567890'
+    Version = '1.0'
+
+    # ------------------------------------------------------------------
+    # Visible cmdlets — read-only support commands only. Explicitly listed;
+    # no wildcards.
+    # ------------------------------------------------------------------
+    VisibleCmdlets = @(
+        @{ Name = 'Get-ComputerInfo'; Parameters = @{ Property = @('OsName','OsVersion','OsHardwareAbstractionLayer','WindowsProductName','WindowsVersion','CsName','CsProcessors','CsTotalPhysicalMemory','BiosSerialNumber','BiosVersion','OsArchitecture') } }
+        @{ Name = 'Get-NetAdapter'; Parameters = @{ Name = @('*') } }
+        @{ Name = 'Get-NetIPConfiguration' }
+        @{ Name = 'Get-NetIPAddress'; Parameters = @{ AddressFamily = @('IPv4','IPv6') } }
+        @{ Name = 'Get-NetConnectionProfile' }
+        @{ Name = 'Get-NetRoute' }
+        @{ Name = 'Get-DnsClientServerAddress' }
+        @{ Name = 'Get-WinUser'; Parameters = @{} }
+        @{ Name = 'Get-LocalUser'; Parameters = @{} }
+        @{ Name = 'Get-WinEvent'; Parameters = @{ LogName = @('System','Application','Windows PowerShell','Microsoft-Windows-PowerShell/Operational'); MaxEvents = @(1..1000) } }
+        @{ Name = 'Get-Process'; Parameters = @{ Name = @('*'); Id = @([int[]]) } }
+        @{ Name = 'Get-Process'; Parameters = @{} }
+        @{ Name = 'Get-CimInstance'; Parameters = @{ ClassName = @('Win32_Process'); Property = @('ProcessId','Name','CreationDate','CommandLine','ExecutablePath','ParentProcessId','WorkingSetSize','Priority','SessionId','UserModeTime','KernelModeTime') } }
+        @{ Name = 'Get-Service'; Parameters = @{ Name = @('*'); DisplayName = @('*') } }
+        @{ Name = 'Get-Service'; Parameters = @{} }
+        @{ Name = 'Get-CimInstance'; Parameters = @{ ClassName = @('Win32_Service'); Property = @('Name','DisplayName','State','StartMode','Started','ProcessId','ServiceType','SystemName','PathName','Description') } }
+        @{ Name = 'Get-Command'; Parameters = @{ Name = @('*'); CommandType = @('Function','Cmdlet') } }
+        @{ Name = 'Get-Help'; Parameters = @{} }
+        @{ Name = 'Get-Member'; Parameters = @{} }
+        @{ Name = 'Select-Object'; Parameters = @{ Property = @('*'); ExpandProperty = @('*') } }
+        @{ Name = 'Where-Object'; Parameters = @{} }
+        @{ Name = 'Sort-Object'; Parameters = @{} }
+        @{ Name = 'Format-List'; Parameters = @{} }
+        @{ Name = 'Format-Table'; Parameters = @{} }
+        @{ Name = 'ConvertTo-Json'; Parameters = @{} }
+        @{ Name = 'Measure-Object'; Parameters = @{} }
+        @{ Name = 'Write-Output'; Parameters = @{} }
+        @{ Name = 'Write-Verbose'; Parameters = @{} }
+    )
+
+    # ------------------------------------------------------------------
+    # Visible functions — the NetPulse administrative functions.
+    # ------------------------------------------------------------------
+    VisibleFunctions = @(
+        'Get-NetPulseComputerInfo',
+        'Get-NetPulseNetworkInfo',
+        'Get-NetPulseOperatingSystemInfo',
+        'Get-NetPulseProcesses',
+        'Get-NetPulseProcessDetails',
+        'Stop-NetPulseProcess',
+        'Get-NetPulseServices',
+        'Get-NetPulseServiceDetails',
+        'Start-NetPulseService',
+        'Stop-NetPulseService',
+        'Restart-NetPulseService',
+        'Restart-NetPulseComputer',
+        'Shutdown-NetPulseComputer',
+        'Get-NetPulseSessionInfo',
+        'Cancel-NetPulsePowerOperation',
+    )
+
+    # ------------------------------------------------------------------
+    # Functions to export — actual implementations.
+    # ------------------------------------------------------------------
+    FunctionsToExport = @{
+
+        # ==================================================================
+        # SYSTEM INFORMATION
+        # ==================================================================
+
+        Get-NetPulseComputerInfo = @{
+            ScriptBlock = {
+                $ci = Get-ComputerInfo -Property OsName,OsVersion,OsHardwareAbstractionLayer,WindowsProductName,WindowsVersion,CsName,CsProcessors,CsTotalPhysicalMemory,BiosSerialNumber,BiosVersion,OsArchitecture
+                $ci | Select-Object OsName,OsVersion,OsHardwareAbstractionLayer,WindowsProductName,WindowsVersion,CsName,CsProcessors,CsTotalPhysicalMemory,BiosSerialNumber,BiosVersion,OsArchitecture |
+                    ConvertTo-Json -Depth 3
+            }
+        }
+
+        Get-NetPulseNetworkInfo = @{
+            ScriptBlock = {
+                $adapters = Get-NetAdapter | Select-Object Name,InterfaceDescription,InterfaceIndex,Status,LinkSpeed,MacAddress,ReceiveLinkSpeed,TransmitLinkSpeed |
+                    ConvertTo-Json -Depth 3
+                $ipconfig = Get-NetIPConfiguration | Select-Object InterfaceAlias,IPv4Address,IPv6Address,DNSServer,IPv4DefaultGateway,IPv6DefaultGateway |
+                    ConvertTo-Json -Depth 3
+                $profiles = Get-NetConnectionProfile | Select-Object Name,InterfaceAlias,InterfaceIndex,NetworkCategory,IPv4Connectivity,IPv6Connectivity |
+                    ConvertTo-Json -Depth 3
+                @{ Adapters = $adapters; IPConfiguration = $ipconfig; ConnectionProfiles = $profiles } | ConvertTo-Json -Depth 3
+            }
+        }
+
+        Get-NetPulseOperatingSystemInfo = @{
+            ScriptBlock = {
+                $os = Get-CimInstance -ClassName Win32_OperatingSystem |
+                    Select-Object Name,Caption,Version,BuildNumber,OSArchitecture,RegisteredUser,SystemDirectory,TotalVisibleMemorySize,FreePhysicalMemory,LastBootUpTime,LocalDateTime,TimeZone |
+                    ConvertTo-Json -Depth 3
+                $cs = Get-CimInstance -ClassName Win32_ComputerSystem |
+                    Select-Object Name,Domain,DomainRole,Manufacturer,Model,NumberOfProcessors,TotalPhysicalMemory |
+                    ConvertTo-Json -Depth 3
+                @{ OperatingSystem = $os; ComputerSystem = $cs } | ConvertTo-Json -Depth 3
+            }
+        }
+
+        # ==================================================================
+        # PROCESS MANAGEMENT
+        # ==================================================================
+
+        Get-NetPulseProcesses = @{
+            ScriptBlock = {
+                $processes = Get-CimInstance -ClassName Win32_Process |
+                    Select-Object ProcessId,Name,CreationDate,CommandLine,ExecutablePath,ParentProcessId,WorkingSetSize,Priority,SessionId |
+                    Sort-Object Name |
+                    ConvertTo-Json -Depth 3
+                $processes
+            }
+        }
+
+        Get-NetPulseProcessDetails = @{
+            ScriptBlock = {
+                param([int] $ProcessId)
+                if (-not $ProcessId -or $ProcessId -le 0) {
+                    throw 'ProcessId must be a positive integer.'
+                }
+                $p = Get-Process -Id $ProcessId -ErrorAction Stop |
+                    Select-Object Id,Name,Path,Company,ProductVersion,FileVersion,StartTime,CPU,PM,VM,NPS,Handles,Threads,PriorityClass,SessionId,MachineName |
+                    ConvertTo-Json -Depth 3
+                $p
+            }
+        }
+
+        Stop-NetPulseProcess = @{
+            ScriptBlock = {
+                param(
+                    [int] $ProcessId,
+                    [string] $ProcessName,
+                    [datetime] $CreationTime
+                )
+
+                # Revalidate all three identifiers before termination.
+                $target = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction Stop
+
+                # Validate PID
+                if ($target.ProcessId -ne $ProcessId) {
+                    throw "PID revalidation failed: expected $ProcessId, found $($target.ProcessId)."
+                }
+
+                # Validate process name (case-insensitive)
+                if ($ProcessName -and $target.Name -ne $ProcessName) {
+                    throw "Process name revalidation failed: expected '$ProcessName', found '$($target.Name)'."
+                }
+
+                # Validate creation time
+                if ($CreationTime) {
+                    $expectedCreation = [System.Management.ManagementDateTimeConverter]::ToDateTime($target.CreationDate)
+                    if ($expectedCreation -ne $CreationTime) {
+                        throw "Creation time revalidation failed: expected $CreationTime, found $expectedCreation."
+                    }
+                }
+
+                # Protect critical Windows processes: PID 0 (Idle), PID 4 (System)
+                if ($ProcessId -eq 0 -or $ProcessId -eq 4) {
+                    throw "Refusing to terminate critical system process PID $ProcessId."
+                }
+
+                # Protect by name — critical Windows system processes
+                $criticalProcesses = @('System','Idle','smss.exe','csrss.exe','wininit.exe','services.exe','lsass.exe','winlogon.exe','dwm.exe','explorer.exe','spoolsv.exe')
+                if ($criticalProcesses -contains $target.Name) {
+                    throw "Refusing to terminate protected process '$($target.Name)' (PID $ProcessId)."
+                }
+
+                # Protect NetPulse management components
+                $netpulseProcesses = @('python.exe','pythonw.exe','uvicorn.exe','netpulse.exe')
+                if ($netpulseProcesses -contains $target.Name -and $target.CommandLine -like '*NetPulse*') {
+                    throw "Refusing to terminate NetPulse component '$($target.Name)' (PID $ProcessId)."
+                }
+
+                # Perform actual termination
+                $result = $target.Terminate()
+                $returnValue = $result.ReturnValue
+
+                if ($returnValue -eq 0) {
+                    @{ Result = 'terminated'; ProcessId = $ProcessId; Name = $target.Name } | ConvertTo-Json -Depth 3
+                } else {
+                    throw "Process termination failed with return code $returnValue (PID $ProcessId)."
+                }
+            }
+        }
+
+        # ==================================================================
+        # WINDOWS SERVICES
+        # ==================================================================
+
+        Get-NetPulseServices = @{
+            ScriptBlock = {
+                $services = Get-CimInstance -ClassName Win32_Service |
+                    Select-Object Name,DisplayName,State,StartMode,Started,ProcessId,ServiceType,SystemName,PathName,Description |
+                    Sort-Object Name |
+                    ConvertTo-Json -Depth 3
+                $services
+            }
+        }
+
+        Get-NetPulseServiceDetails = @{
+            ScriptBlock = {
+                param([string] $ServiceName)
+                if ([string]::IsNullOrWhiteSpace($ServiceName)) {
+                    throw 'ServiceName is required.'
+                }
+                if ($ServiceName -match '[;|&$<>(){}]') {
+                    throw 'ServiceName contains invalid characters.'
+                }
+                $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$ServiceName'" -ErrorAction Stop |
+                    Select-Object Name,DisplayName,State,StartMode,Started,ProcessId,ServiceType,SystemName,PathName,Description,StartName,ErrorControl,ExitCode,ServiceSpecificExitCode |
+                    ConvertTo-Json -Depth 3
+                $svc
+            }
+        }
+
+        Start-NetPulseService = @{
+            ScriptBlock = {
+                param([string] $ServiceName)
+                if ([string]::IsNullOrWhiteSpace($ServiceName)) {
+                    throw 'ServiceName is required.'
+                }
+                if ($ServiceName -match '[;|&$<>(){}]') {
+                    throw 'ServiceName contains invalid characters.'
+                }
+                $protectedServices = @('NetPulseManagement','NetPulseAgent','WinMgmt','EventSystem','Schedule','Lsm','PlugPlay','PolicyAgent','ProtectedStorage','SamSs','sppsvc','TrustInstaller','BITS','wuauserv','CryptSvc','Dnscache','lmhosts','RemoteRegistry','WinHttpAutoProxySvc')
+                if ($protectedServices -contains $ServiceName) {
+                    throw "Refusing to start protected service '$ServiceName'."
+                }
+                $svc = Get-Service -Name $ServiceName -ErrorAction Stop
+                $svc.Start()
+                $svc | Select-Object Name,DisplayName,Status,StartType | ConvertTo-Json -Depth 3
+            }
+        }
+
+        Stop-NetPulseService = @{
+            ScriptBlock = {
+                param([string] $ServiceName)
+                if ([string]::IsNullOrWhiteSpace($ServiceName)) {
+                    throw 'ServiceName is required.'
+                }
+                if ($ServiceName -match '[;|&$<>(){}]') {
+                    throw 'ServiceName contains invalid characters.'
+                }
+                $protectedServices = @('NetPulseManagement','NetPulseAgent','WinMgmt','EventSystem','Schedule','Lsm','PlugPlay','PolicyAgent','ProtectedStorage','SamSs','sppsvc','TrustInstaller','BITS','wuauserv','CryptSvc','Dnscache','lmhosts','RemoteRegistry','WinHttpAutoProxySvc')
+                if ($protectedServices -contains $ServiceName) {
+                    throw "Refusing to stop protected service '$ServiceName'."
+                }
+                $svc = Get-Service -Name $ServiceName -ErrorAction Stop
+                $svc.Stop()
+                $svc | Select-Object Name,DisplayName,Status,StartType | ConvertTo-Json -Depth 3
+            }
+        }
+
+        Restart-NetPulseService = @{
+            ScriptBlock = {
+                param([string] $ServiceName)
+                if ([string]::IsNullOrWhiteSpace($ServiceName)) {
+                    throw 'ServiceName is required.'
+                }
+                if ($ServiceName -match '[;|&$<>(){}]') {
+                    throw 'ServiceName contains invalid characters.'
+                }
+                $protectedServices = @('NetPulseManagement','NetPulseAgent','WinMgmt','EventSystem','Schedule','Lsm','PlugPlay','PolicyAgent','ProtectedStorage','SamSs','sppsvc','TrustInstaller','BITS','wuauserv','CryptSvc','Dnscache','lmhosts','RemoteRegistry','WinHttpAutoProxySvc')
+                if ($protectedServices -contains $ServiceName) {
+                    throw "Refusing to restart protected service '$ServiceName'."
+                }
+                $svc = Get-Service -Name $ServiceName -ErrorAction Stop
+                $svc.Stop()
+                Start-Sleep -Seconds 2
+                $svc.Start()
+                $svc | Select-Object Name,DisplayName,Status,StartType | ConvertTo-Json -Depth 3
+            }
+        }
+
+        # ==================================================================
+        # POWER CONTROLS
+        # ==================================================================
+
+        Restart-NetPulseComputer = @{
+            ScriptBlock = {
+                param([switch] $Force)
+                $countdown = 60
+                Write-Output "Computer restart scheduled in $countdown seconds. Run Cancel-NetPulsePowerOperation to cancel."
+                $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+                $rebootFlag = if ($Force) { 6 } else { 4 }
+                $result = $os.Win32Shutdown($rebootFlag, $countdown)
+                @{ Result = 'restart_scheduled'; CountdownSeconds = $countdown; Force = $Force.ToBool(); Win32ShutdownResult = $result.ReturnValue } | ConvertTo-Json -Depth 3
+            }
+        }
+
+        Shutdown-NetPulseComputer = @{
+            ScriptBlock = {
+                param([switch] $Force)
+                $countdown = 60
+                Write-Output "Computer shutdown scheduled in $countdown seconds. Run Cancel-NetPulsePowerOperation to cancel."
+                $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+                $shutdownFlag = if ($Force) { 12 } else { 8 }
+                $result = $os.Win32Shutdown($shutdownFlag, $countdown)
+                @{ Result = 'shutdown_scheduled'; CountdownSeconds = $countdown; Force = $Force.ToBool(); Win32ShutdownResult = $result.ReturnValue } | ConvertTo-Json -Depth 3
+            }
+        }
+
+        # ==================================================================
+        # SESSION MANAGEMENT
+        # ==================================================================
+
+        Get-NetPulseSessionInfo = @{
+            ScriptBlock = {
+                @{
+                    UserName = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+                    ConfigurationName = 'NetPulseAdmin'
+                    CurrentDateTime = (Get-Date).ToUniversalTime().ToString('o')
+                } | ConvertTo-Json -Depth 3
+            }
+        }
+
+        Cancel-NetPulsePowerOperation = @{
+            ScriptBlock = {
+                try {
+                    & shutdown /a
+                    @{ Result = 'cancel_attempted'; Message = 'Shutdown abort command issued (shutdown /a).' } | ConvertTo-Json -Depth 3
+                } catch {
+                    @{ Result = 'cancel_failed'; Error = $_.Exception.Message } | ConvertTo-Json -Depth 3
+                }
+            }
+        }
+    }
+
+    VisibleAliases = @()
+    VisibleScripts = @()
+    LanguageMode = 'RestrictedLanguage'
+    SessionType = 'Default'
+    EnvironmentVariables = @()
+
+}

@@ -20,7 +20,7 @@ const settings = {
   general: {
     app_name: { value: 'NetPulse' },
     default_theme: { value: 'dark' },
-    timezone: { value: 'UTC' },
+    timezone: { value: 'Asia/Kolkata' },
     date_format: { value: 'YYYY-MM-DD HH:mm:ss' },
   },
   monitoring: {

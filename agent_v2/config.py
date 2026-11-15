@@ -35,7 +35,7 @@ VALID_METRIC_IDS = {
 }
 
 # Core agent settings
-AGENT_ID = os.getenv("NETPULSE_AGENT_ID", "pc-dev-01")
+AGENT_ID = os.getenv("NETPULSE_AGENT_ID", "agent-local-01")
 SERVER_URL = os.getenv("NETPULSE_SERVER_URL", "http://127.0.0.1:8000")
 AGENT_TOKEN = os.getenv("NETPULSE_AGENT_TOKEN", "")
 ENROLLMENT_MODE = os.getenv("NETPULSE_ENROLLMENT_MODE", "none")
@@ -83,3 +83,35 @@ BUFFER_POLICY = os.getenv("NETPULSE_BUFFER_POLICY", "fail_ok").lower()
 # Batch policy
 BATCH_SIZE = int(os.getenv("NETPULSE_BATCH_SIZE", "100"))
 BATCH_TIMEOUT = int(os.getenv("NETPULSE_BATCH_TIMEOUT", "30"))
+
+# ---------------------------------------------------------------------------
+# JEA / Remote Administration configuration (additive)
+# ---------------------------------------------------------------------------
+
+# Path to the JEA provisioning script (PowerShell).
+JEA_INSTALL_SCRIPT = os.getenv(
+    "NETPULSE_JEA_INSTALL_SCRIPT",
+    str(PROJECT_ROOT / "scripts" / "Install-NetPulseJEA.ps1"),
+)
+# Path to the JEA removal script (PowerShell).
+JEA_UNINSTALL_SCRIPT = os.getenv(
+    "NETPULSE_JEA_UNINSTALL_SCRIPT",
+    str(PROJECT_ROOT / "scripts" / "Uninstall-NetPulseJEA.ps1"),
+)
+# JEA endpoint name.
+JEA_ENDPOINT_NAME = os.getenv("NETPULSE_JEA_ENDPOINT_NAME", "NetPulseAdmin")
+# WinRM port used by the JEA endpoint.
+JEA_WINRM_PORT = int(os.getenv("NETPULSE_JEA_WINRM_PORT", "5985"))
+# Whether consent has been recorded (persisted locally by the consent app).
+# Stored as a file marker; the agent reads it to report state.
+JEA_CONSENT_STATE_DIR = os.getenv(
+    "NETPULSE_JEA_CONSENT_STATE_DIR",
+    str(Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "NetPulse" / "jea"),
+)
+# Consent state file names.
+JEA_CONSENT_ENABLED_FILE = "jea_enabled"
+JEA_CONSENT_DECLINED_FILE = "jea_declined"
+JEA_CONSENT_FAILED_FILE = "jea_failed"
+
+# Whether the agent is on Windows (detected at runtime).
+IS_WINDOWS = os.name == "nt"

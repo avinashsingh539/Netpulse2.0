@@ -1,6 +1,7 @@
 import { jsx as _jsx } from "react/jsx-runtime";
 import React from 'react';
 import * as echarts from 'echarts';
+import { formatTime } from '../data/format';
 /**
  * Per-core CPU heatmap.
  *
@@ -33,8 +34,7 @@ const CpuHeatmap = ({ data, height = 200 }) => {
         // X-axis: deduplicated, sorted timestamps formatted as HH:MM:SS labels.
         const sortedTimestamps = [...new Set(validData.map((d) => d.timestamp))].sort((a, b) => a - b);
         const xCategories = sortedTimestamps.map((ts) => {
-            const d = new Date(ts);
-            return d.toLocaleTimeString(undefined, {
+            return formatTime(ts, {
                 hour12: false,
                 hour: '2-digit',
                 minute: '2-digit',
@@ -78,7 +78,7 @@ const CpuHeatmap = ({ data, height = 200 }) => {
                     const ts = sortedTimestamps[d[0]];
                     const core = coreIndices[d[1]];
                     const val = d[2];
-                    const timeStr = new Date(ts).toLocaleTimeString(undefined, {
+                    const timeStr = formatTime(ts, {
                         hour12: false,
                         hour: '2-digit',
                         minute: '2-digit',

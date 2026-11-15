@@ -162,5 +162,47 @@ export class MockDataSource {
     async listLogEvents(_hostId) {
         return [];
     }
+    async listProcesses(_hostId) {
+        return [];
+    }
+    async listServices(_hostId) {
+        return [];
+    }
+    async refreshProcessList() {
+        return [];
+    }
+    async refreshServiceList() {
+        return [];
+    }
+    async startService(_hostId, _serviceName) {
+        return { success: false, error: 'Not supported in mock mode' };
+    }
+    async stopService(_hostId, _serviceName) {
+        return { success: false, error: 'Not supported in mock mode' };
+    }
+    async restartService(_hostId, _serviceName) {
+        return { success: false, error: 'Not supported in mock mode' };
+    }
+    async terminateProcess(_hostId, _processId, _processName, _creationTime) {
+        return { success: false, error: 'Not supported in mock mode' };
+    }
+    async listJEASessions(_hostId) {
+        return { sessions: [], count: 0 };
+    }
+    async createJEASession(request) {
+        return { session_id: '', host_id: request.host_id, hostname: 'mock-host', status: 'connected', execution_identity: 'LOCALSYSTEM', endpoint_name: 'NetPulseAdmin', expires_at: Date.now() + 3600000 };
+    }
+    async closeJEASession(sessionId) {
+        return { session_id: sessionId, status: 'closed' };
+    }
+    async executeInJEASession(request) {
+        return { session_id: request.session_id, function: request.function, success: false, output: ['Mock JEA session not available'], error: null, exit_code: 0 };
+    }
+    async executeJEA(request) {
+        return { host_id: request.host_id, hostname: 'mock-host', function: request.function, success: false, output: ['Mock JEA execute not available'], error: null, exit_code: 0 };
+    }
+    async pingJEASession(_sessionId) {
+        return { ok: false, age_ms: 0 };
+    }
 }
 export const mockDataSource = new MockDataSource();

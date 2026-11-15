@@ -25,6 +25,14 @@ import type {
   LogEvent,
   SubnetInterfaceInventory,
   NetworkHealthResponse,
+  JEAExecuteRequest,
+  JEAExecuteResponse,
+  JEASessionCreateRequest,
+  JEASessionCreateResponse,
+  JEAExecuteInSessionRequest,
+  JEAExecuteInSessionResponse,
+  JEACloseSessionResponse,
+  JEAListSessionsResponse,
 } from '../types';
 
 // Use same-origin requests by default; Vite proxies /api to FastAPI.
@@ -152,6 +160,32 @@ export class LiveDataSource implements DataSource {
   async listHosts() {
     const res = await this.client.get('/api/v2/hosts');
     return res.data as Host[];
+  }
+
+  async getRemoteHostState(hostId: string) {
+    const res = await this.client.get(`/api/v2/hosts/${encodeURIComponent(hostId)}/remote`);
+    return res.data as import('../types').RemoteEndpointConfig;
+  }
+
+  async listRemoteJobs(hostId?: string) {
+    const res = await this.client.get('/api/v2/remote/jobs', {
+      params: hostId ? { host_id: hostId } : undefined,
+    });
+    return res.data as { jobs: import('../types').RemoteActionJob[]; count: number };
+  }
+
+  async listRemoteTerminalSessions(hostId?: string) {
+    const res = await this.client.get('/api/v2/remote/terminal-sessions', {
+      params: hostId ? { host_id: hostId } : undefined,
+    });
+    return res.data as { sessions: import('../types').RemoteTerminalSession[]; count: number };
+  }
+
+  async listRemoteHistory(hostId?: string, limit = 200) {
+    const res = await this.client.get('/api/v2/remote/history', {
+      params: hostId ? { host_id: hostId, limit } : { limit },
+    });
+    return res.data as { events: import('../types').RemoteAuditEvent[]; count: number };
   }
 
   async getHost(id: string) {
@@ -430,6 +464,39 @@ export class LiveDataSource implements DataSource {
   async listLogEvents(hostId: string) {
     const res = await this.client.get(`/api/v2/hosts/${hostId}/logs`);
     return res.data as LogEvent[];
+  }
+
+  // JEA remote execution
+  async executeJEA(request: JEAExecuteRequest) {
+    const res = await this.client.post('/api/v2/remote/execute', request);
+    return res.data as JEAExecuteResponse;
+  }
+
+  async createJEASession(request: JEASessionCreateRequest) {
+    const res = await this.client.post('/api/v2/remote/sessions', request);
+    return res.data as JEASessionCreateResponse;
+  }
+
+  async executeInJEASession(request: JEAExecuteInSessionRequest) {
+    const res = await this.client.post(
+      `/api/v2/remote/sessions/${encodeURIComponent(request.session_id)}/execute`,
+      request,
+    );
+    return res.data as JEAExecuteInSessionResponse;
+  }
+
+  async closeJEASession(sessionId: string) {
+    const res = await this.client.delete(
+      `/api/v2/remote/sessions/${encodeURIComponent(sessionId)}`,
+    );
+    return res.data as JEACloseSessionResponse;
+  }
+
+  async listJEASessions(hostId?: string) {
+    const res = await this.client.get('/api/v2/remote/sessions', {
+      params: hostId ? { host_id: hostId } : undefined,
+    });
+    return res.data as JEAListSessionsResponse;
   }
 }
 

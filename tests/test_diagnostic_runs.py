@@ -227,6 +227,7 @@ def test_settings_are_validated_persisted_and_emitted_as_events(diagnostic_api):
     defaults = client.get("/api/v2/settings", headers=headers)
     assert defaults.status_code == 200
     assert defaults.json()["general"]["default_theme"]["value"] == "dark"
+    assert defaults.json()["general"]["timezone"]["value"] == "Asia/Kolkata"
     assert defaults.json()["alerting"]["silence_default_minutes"]["value"] == 60
     assert defaults.json()["notifications"]["in_app_enabled"]["value"] is True
 

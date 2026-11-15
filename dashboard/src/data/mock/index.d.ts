@@ -1,5 +1,5 @@
 import type { DataSource } from '../api/index';
-import type { Host, HostCreate, HostUpdate, Subnet, SubnetCreate, MetricPoint, Alert, Incident, DiskPartition } from '../types';
+import type { Host, HostCreate, HostUpdate, Subnet, SubnetCreate, MetricPoint, Alert, Incident, DiskPartition, JEAExecuteRequest, JEAExecuteResponse, JEASessionCreateRequest, JEASessionCreateResponse, JEAExecuteInSessionRequest, JEAExecuteInSessionResponse, JEACloseSessionResponse, JEAListSessionsResponse } from '../types';
 export declare class MockDataSource implements DataSource {
     private hosts;
     private subnets;
@@ -122,5 +122,34 @@ export declare class MockDataSource implements DataSource {
     listProcessSnapshots(_hostId: string): Promise<never[]>;
     listPartitions(_hostId: string): Promise<DiskPartition[]>;
     listLogEvents(_hostId: string): Promise<never[]>;
+    listProcesses(_hostId?: string): Promise<never[]>;
+    listServices(_hostId?: string): Promise<never[]>;
+    refreshProcessList(): Promise<never[]>;
+    refreshServiceList(): Promise<never[]>;
+    startService(_hostId: string, _serviceName: string): Promise<{
+        success: boolean;
+        error: string;
+    }>;
+    stopService(_hostId: string, _serviceName: string): Promise<{
+        success: boolean;
+        error: string;
+    }>;
+    restartService(_hostId: string, _serviceName: string): Promise<{
+        success: boolean;
+        error: string;
+    }>;
+    terminateProcess(_hostId: string, _processId: number, _processName: string, _creationTime?: Date): Promise<{
+        success: boolean;
+        error: string;
+    }>;
+    listJEASessions(_hostId?: string): Promise<JEAListSessionsResponse>;
+    createJEASession(request: JEASessionCreateRequest): Promise<JEASessionCreateResponse>;
+    closeJEASession(sessionId: string): Promise<JEACloseSessionResponse>;
+    executeInJEASession(request: JEAExecuteInSessionRequest): Promise<JEAExecuteInSessionResponse>;
+    executeJEA(request: JEAExecuteRequest): Promise<JEAExecuteResponse>;
+    pingJEASession(_sessionId: string): Promise<{
+        ok: boolean;
+        age_ms: number;
+    }>;
 }
 export declare const mockDataSource: MockDataSource;

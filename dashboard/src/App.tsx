@@ -10,6 +10,7 @@ import NetworkHealth from './pages/NetworkHealth';
 import Alerts from './pages/Alerts';
 import Troubleshooting from './pages/Troubleshooting';
 import Events from './pages/Events';
+import RemoteManagement from './pages/RemoteManagement';
 import Settings from './pages/Settings';
 import { SubnetDashboard } from './pages/subnets/SubnetDashboard';
 
@@ -28,6 +29,7 @@ export default function App() {
           <Route path="alerts" element={<Alerts />} />
           <Route path="troubleshooting" element={<Troubleshooting />} />
           <Route path="events" element={<Events />} />
+          <Route path="remote" element={<RemoteManagement />} />
           <Route path="settings" element={<Settings />} />
           <Route path="subnets" element={<SubnetDashboard />} />
           <Route path="fleet" element={<Navigate to="/" replace />} />

@@ -1,12 +1,12 @@
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 import { useEffect, useState } from 'react';
-import { Activity, Bell, ChevronLeft, ChevronRight, History, LayoutDashboard, Monitor, Network, Settings, Wifi, Wrench, Layers, } from 'lucide-react';
+import { Activity, Bell, ChevronLeft, ChevronRight, History, LayoutDashboard, Monitor, Network, Settings, ShieldCheck, Wifi, Wrench, Layers, } from 'lucide-react';
 import { NavLink, Outlet } from 'react-router-dom';
 import { useApplicationSettingsStore, useThemeStore } from '../../app/store';
 import { TopBar } from './TopBar';
 import { liveDataSource } from '../../data/api/client';
 import { LogOut } from 'lucide-react';
-import { configureDateDisplay } from '../../data/format';
+import { configureDateDisplay, DEFAULT_DISPLAY_TIMEZONE } from '../../data/format';
 const NAV_ITEMS = [
     { to: '/', icon: LayoutDashboard, label: 'Overview', end: true },
     { to: '/devices', icon: Monitor, label: 'Hosts' },
@@ -14,6 +14,7 @@ const NAV_ITEMS = [
     { to: '/live', icon: Activity, label: 'Live monitoring' },
     { to: '/network', icon: Network, label: 'Network health' },
     { to: '/alerts', icon: Bell, label: 'Alerts', badge: true },
+    { to: '/remote', icon: ShieldCheck, label: 'Remote management' },
     { to: '/troubleshooting', icon: Wrench, label: 'Diagnostics' },
     { to: '/events', icon: History, label: 'Events & history' },
     { to: '/settings', icon: Settings, label: 'Settings' },
@@ -59,7 +60,7 @@ export function Shell() {
                 return;
             const general = settings.general ?? {};
             const appName = String(general.app_name?.value ?? 'NetPulse');
-            const timezone = String(general.timezone?.value ?? 'UTC');
+            const timezone = String(general.timezone?.value ?? DEFAULT_DISPLAY_TIMEZONE);
             const dateFormat = String(general.date_format?.value ?? 'YYYY-MM-DD HH:mm:ss');
             const defaultTheme = general.default_theme?.value;
             setAppName(appName);

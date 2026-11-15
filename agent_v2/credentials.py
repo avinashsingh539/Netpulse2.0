@@ -121,7 +121,7 @@ class CredentialStore:
             return False
     def __init__(self, agent_id: str = None, logger: logging.Logger = None):
         self.logger = logger or logging.getLogger("agent_v2.credentials")
-        self.agent_id = agent_id or os.getenv("NETPULSE_AGENT_ID", "pc-dev-01")
+        self.agent_id = agent_id or os.getenv("NETPULSE_AGENT_ID", "agent-local-01")
         self._cache: dict[str, Any] | None = None
         # Per-agent credential location. Defaults to the module-level path so
         # callers (tests, main.py) can override it before construction to keep

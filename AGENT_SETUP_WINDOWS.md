@@ -23,6 +23,7 @@ python -m agent_v2.main
 ```
 
 For a same-laptop test, set the server URL to `http://127.0.0.1:8000`. Replace the ID/token and URL with the values for the actual deployment. The correct module entry point is `python -m agent_v2.main`.
+The documented HTTP URLs are for local or trusted private-network demos only; do not send enrollment tokens or agent credentials over an untrusted network.
 
 ## Subsequent launches
 
@@ -57,6 +58,7 @@ $env:NETPULSE_BATCH_TIMEOUT = "5"
 - If the server is temporarily unavailable, the ingestor/buffer retries according to configured retry settings.
 - Agent IDs must be unique across simultaneously monitored machines.
 - Do not copy a credential file from one machine/agent ID to another.
+- Host timestamps are stored as UTC instants; dashboard displays use the configured timezone (default `Asia/Kolkata` / IST).
 
 ## Stop
 

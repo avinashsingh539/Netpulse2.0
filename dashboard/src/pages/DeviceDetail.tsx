@@ -237,6 +237,17 @@ export default function DeviceDetail() {
     };
   }, [diskPoints]);
 
+  const latestDiskPoint = useMemo(() => {
+    let highest: { timestamp: number; value: number } | undefined;
+    for (const series of diskSeriesPerPartition) {
+      const point = series.data.at(-1);
+      if (point && point.value !== null && (!highest || point.value > highest.value)) {
+        highest = { timestamp: point.timestamp, value: point.value };
+      }
+    }
+    return highest;
+  }, [diskSeriesPerPartition]);
+
   // latestValue is derived from ALL available points (not chart-range filtered)
   // so the KPI card stays meaningful even when the range has no points.
   const latestPoint = useCallback((metricId: string) => displayedPoints(metricId).at(-1), [displayedPoints]);
@@ -325,10 +336,10 @@ export default function DeviceDetail() {
     {/* KPI cards */}
     <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
       {(['cpu.total', 'mem.used_pct', 'disk.used_pct'] as const).map((id, i) => {
-        const label = ['CPU', 'Memory', 'Disk'][i];
+        const label = id === DISK_METRIC_ID ? 'Disk (max)' : ['CPU', 'Memory'][i];
         const unit = '%';
-        const val = latestValue(id);
-        const ts = latestPoint(id)?.timestamp;
+        const val = id === DISK_METRIC_ID ? latestDiskPoint?.value : latestValue(id);
+        const ts = id === DISK_METRIC_ID ? latestDiskPoint?.timestamp : latestPoint(id)?.timestamp;
         return <KpiCard key={id} label={label} value={val} unit={unit} sampleTs={ts} isOffline={isOffline} />;
       })}
       <div className="panel">

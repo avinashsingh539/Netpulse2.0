@@ -2,10 +2,11 @@
 // All timestamps are UTC epoch milliseconds.
 // Centralized formatting — UI components must not call toFixed() or format numbers directly.
 export const EM_DASH = '\u2014';
-let displayTimezone = 'UTC';
+export const DEFAULT_DISPLAY_TIMEZONE = 'Asia/Kolkata';
+let displayTimezone = DEFAULT_DISPLAY_TIMEZONE;
 let displayDateFormat = 'locale';
 export function configureDateDisplay(timezone, dateFormat) {
-    displayTimezone = timezone || 'local';
+    displayTimezone = timezone || DEFAULT_DISPLAY_TIMEZONE;
     displayDateFormat = dateFormat || 'locale';
 }
 export function formatTimestamp(ms) {
@@ -27,6 +28,7 @@ export function formatTimestamp(ms) {
     const parts = new Intl.DateTimeFormat('en-US', {
         ...options,
         month: '2-digit',
+        day: '2-digit',
         hourCycle: 'h23',
     }).formatToParts(date);
     const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
@@ -40,13 +42,14 @@ export function formatTimestamp(ms) {
         return `${day}/${month}/${year} ${time}`;
     return `${year}-${month}-${day} ${time}`;
 }
-export function formatTime(ms) {
+export function formatTime(ms, timeOptions) {
     if (ms === null || ms === undefined)
         return EM_DASH;
     const options = {
         hour: '2-digit',
         minute: '2-digit',
-        second: '2-digit',
+        ...(timeOptions === undefined ? { second: '2-digit' } : {}),
+        ...timeOptions,
     };
     if (displayTimezone !== 'local')
         options.timeZone = displayTimezone;

@@ -474,6 +474,73 @@ class Diagnostic(DiagnosticBase, TimestampMixin):
 
 
 # ---------------------------------------------------------------------------
+# Remote management models
+# ---------------------------------------------------------------------------
+
+class RemoteEndpointConfig(BaseModel):
+    host_id: str
+    management_state: Literal["monitoring_only", "remote_management_enabled", "remote_management_unavailable", "agent_offline"] = "monitoring_only"
+    remote_management_enabled: bool = False
+    execution_identity: str = "unknown"
+    elevation_state: str = "unknown"
+    service_name: str | None = None
+    service_account: str | None = None
+    configured_by: str | None = None
+    configured_at: int | None = None
+    updated_at: int | None = None
+    last_seen: int | None = None
+
+
+class RemoteActionJob(BaseModel):
+    job_id: str
+    host_id: str
+    action_type: str
+    status: Literal["pending", "delivered", "running", "completed", "failed", "cancelled", "expired"] = "pending"
+    request_correlation_id: str | None = None
+    reason: str | None = None
+    payload: dict = Field(default_factory=dict)
+    result: str | None = None
+    error_detail: str | None = None
+    created_at: int
+    updated_at: int
+    delivered_at: int | None = None
+    completed_at: int | None = None
+    expires_at: int | None = None
+    actor: str = "lab_administrator"
+
+
+class RemoteTerminalSession(BaseModel):
+    session_id: str
+    host_id: str
+    status: Literal["active", "closed", "expired", "terminated"] = "active"
+    execution_identity: str = "unknown"
+    elevation_state: str = "unknown"
+    created_by: str = "lab_administrator"
+    created_at: int
+    updated_at: int
+    expires_at: int | None = None
+    last_activity: int | None = None
+    terminal_type: str = "powershell"
+    metadata: dict = Field(default_factory=dict)
+
+
+class RemoteAuditEvent(BaseModel):
+    id: int | None = None
+    actor: str
+    host_id: str
+    hostname: str | None = None
+    agent_id: str | None = None
+    action_type: str
+    action_parameters: dict = Field(default_factory=dict)
+    reason: str | None = None
+    job_id: str | None = None
+    execution_identity: str | None = None
+    result: str | None = None
+    error_detail: str | None = None
+    created_at: int
+
+
+# ---------------------------------------------------------------------------
 # API response wrappers
 # ---------------------------------------------------------------------------
 

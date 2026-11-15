@@ -717,6 +717,68 @@ class TestHeartbeat:
         # last_seen must be non-decreasing across repeated heartbeats.
         assert seen_values == sorted(seen_values), f"last_seen went backwards: {seen_values}"
 
+    def test_heartbeat_persists_agent_reported_jea_state(self, client, enrolled_host):
+        import sqlite3
+
+        host_id = enrolled_host["host_id"]
+        response = client.post(
+            f"/api/v2/heartbeat/{host_id}",
+            json={
+                "jea_state": {
+                    "management_state": "monitoring_only",
+                    "remote_management_enabled": False,
+                    "execution_identity": "unknown",
+                    "elevation_state": "none",
+                    "configured_by": "netpulse_agent",
+                }
+            },
+            headers={"x-agent-token": enrolled_host["credential"]},
+        )
+
+        assert response.status_code == 200, response.text
+        with sqlite3.connect(DB_PATH) as db:
+            row = db.execute(
+                "SELECT management_state, remote_management_enabled "
+                "FROM remote_endpoint_config WHERE host_id=?",
+                (host_id,),
+            ).fetchone()
+        assert row == ("monitoring_only", 0)
+
+
+class TestWindowsEventAgentEndpoints:
+    def test_checkpoint_round_trip(self, client, enrolled_host):
+        host_id = enrolled_host["host_id"]
+        headers = {"x-agent-token": enrolled_host["credential"]}
+        checkpoint = {
+            "host_id": host_id,
+            "channel": "System",
+            "last_scan_at": int(time.time() * 1000),
+        }
+
+        saved = client.post(
+            "/api/v2/windows-events/checkpoint",
+            json=checkpoint,
+            headers=headers,
+        )
+        assert saved.status_code == 200, saved.text
+
+        restored = client.get(
+            f"/api/v2/windows-events/checkpoint?host_id={host_id}",
+            headers=headers,
+        )
+        assert restored.status_code == 200, restored.text
+        assert restored.json()[0]["channel"] == "System"
+        assert restored.json()[0]["last_scan_at"] == checkpoint["last_scan_at"]
+
+    def test_empty_event_scan_is_accepted(self, client, enrolled_host):
+        response = client.post(
+            "/api/v2/windows-events",
+            json={"host_id": enrolled_host["host_id"], "events": [], "disk_health": []},
+            headers={"x-agent-token": enrolled_host["credential"]},
+        )
+
+        assert response.status_code == 202, response.text
+
 
 class TestHistoricalMetrics:
     """Regression tests for historical chart data: time-range queries, ordering,

@@ -7,6 +7,7 @@ import {
   fmtDuration,
   fmtClock,
   formatTimestamp,
+  formatTime,
   configureDateDisplay,
   EM_DASH,
 } from './format';
@@ -93,7 +94,7 @@ describe('fmtClock', () => {
 });
 
 describe('formatTimestamp', () => {
-  afterEach(() => configureDateDisplay('UTC', 'locale'));
+  afterEach(() => configureDateDisplay('Asia/Kolkata', 'locale'));
 
   it('should format a timestamp to date string', () => {
     const date = new Date('2024-01-15T10:30:00Z');
@@ -112,6 +113,13 @@ describe('formatTimestamp', () => {
   it('uses the configured timezone and date format', () => {
     configureDateDisplay('America/Los_Angeles', 'YYYY-MM-DD HH:mm:ss');
     expect(formatTimestamp(Date.parse('2024-01-01T00:00:00Z'))).toBe('2023-12-31 16:00:00');
+  });
+
+  it('formats timestamps in IST by default', () => {
+    configureDateDisplay('', 'YYYY-MM-DD HH:mm:ss');
+    const timestamp = Date.parse('2024-01-01T00:00:00Z');
+    expect(formatTimestamp(timestamp)).toBe('2024-01-01 05:30:00');
+    expect(formatTime(timestamp, { hour12: false, hour: '2-digit', minute: '2-digit' })).toBe('05:30');
   });
 });
 

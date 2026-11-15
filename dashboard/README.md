@@ -1,32 +1,24 @@
-# React + TypeScript + Vite
+# NetPulse 2.0 Dashboard
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+The React/TypeScript dashboard is part of the NetPulse 2.0 V2 application. For prerequisites, backend configuration, enrollment, and security limitations, see the [root README](../README.md) and [Windows server setup](../SERVER_SETUP_WINDOWS.md).
 
-Currently, two official plugins are available:
+## Development
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+From this directory, with a supported Node.js version installed:
 
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `oxlint-tsgolint` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```powershell
+npm ci
+npm run dev
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+The Vite development server listens on port `5173` and proxies `/api` requests to the local V2 backend at `http://127.0.0.1:8000`. Sign in with the backend's `NETPULSE_DASHBOARD_TOKEN`.
+
+## Build and tests
+
+```powershell
+npm run build
+npm test
+npm run lint
+```
+
+The Vite development server is intended for local/trusted-network staging and is not a production web server.

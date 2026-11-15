@@ -41,6 +41,121 @@ export interface HostUpdate {
     last_seen?: number | null;
     last_ip?: string | null;
 }
+export type RemoteManagementState = 'monitoring_only' | 'remote_management_enabled' | 'remote_management_unavailable' | 'agent_offline';
+export interface RemoteEndpointConfig {
+    host_id: string;
+    hostname?: string | null;
+    agent_status?: string | null;
+    last_seen?: number | null;
+    management_state: RemoteManagementState;
+    remote_management_enabled: boolean;
+    execution_identity: string;
+    elevation_state: string;
+    service_name?: string | null;
+    service_account?: string | null;
+    configured_by?: string | null;
+    configured_at?: number | null;
+    updated_at?: number | null;
+}
+export interface RemoteActionJob {
+    job_id: string;
+    host_id: string;
+    action_type: string;
+    status: 'pending' | 'delivered' | 'running' | 'completed' | 'failed' | 'cancelled' | 'expired';
+    request_correlation_id?: string | null;
+    reason?: string | null;
+    payload?: Record<string, unknown>;
+    result?: string | null;
+    error_detail?: string | null;
+    created_at: number;
+    updated_at: number;
+    delivered_at?: number | null;
+    completed_at?: number | null;
+    expires_at?: number | null;
+    actor?: string | null;
+}
+export interface RemoteTerminalSession {
+    session_id: string;
+    host_id: string;
+    status: 'active' | 'closed' | 'expired' | 'terminated';
+    execution_identity: string;
+    elevation_state: string;
+    created_by?: string | null;
+    created_at: number;
+    updated_at: number;
+    expires_at?: number | null;
+    last_activity?: number | null;
+    terminal_type?: string | null;
+    metadata?: Record<string, unknown>;
+}
+export interface RemoteAuditEvent {
+    id?: number | null;
+    actor: string;
+    host_id: string;
+    hostname?: string | null;
+    agent_id?: string | null;
+    action_type: string;
+    action_parameters?: Record<string, unknown>;
+    reason?: string | null;
+    job_id?: string | null;
+    execution_identity?: string | null;
+    result?: string | null;
+    error_detail?: string | null;
+    created_at: number;
+}
+export type JEAFunctionName = 'Get-NetPulseComputerInfo' | 'Get-NetPulseNetworkInfo' | 'Get-NetPulseOperatingSystemInfo' | 'Get-NetPulseProcesses' | 'Get-NetPulseProcessDetails' | 'Stop-NetPulseProcess' | 'Get-NetPulseServices' | 'Get-NetPulseServiceDetails' | 'Start-NetPulseService' | 'Stop-NetPulseService' | 'Restart-NetPulseService' | 'Restart-NetPulseComputer' | 'Shutdown-NetPulseComputer' | 'Get-NetPulseSessionInfo' | 'Cancel-NetPulsePowerOperation';
+export interface JEAExecuteRequest {
+    host_id: string;
+    function: JEAFunctionName;
+    params?: Record<string, unknown>;
+    reason?: string;
+    job_id?: string;
+}
+export interface JEAExecuteResponse {
+    host_id: string;
+    hostname: string;
+    function: string;
+    success: boolean;
+    output: unknown;
+    error: string | null;
+    exit_code: number;
+}
+export interface JEASessionCreateRequest {
+    host_id: string;
+    ttl_seconds?: number;
+    reason?: string;
+}
+export interface JEASessionCreateResponse {
+    session_id: string;
+    host_id: string;
+    hostname: string;
+    status: string;
+    execution_identity: string;
+    endpoint_name: string;
+    expires_at: number;
+}
+export interface JEAExecuteInSessionRequest {
+    session_id: string;
+    function: JEAFunctionName;
+    params?: Record<string, unknown>;
+    reason?: string;
+}
+export interface JEAExecuteInSessionResponse {
+    session_id: string;
+    function: string;
+    success: boolean;
+    output: unknown;
+    error: string | null;
+    exit_code: number;
+}
+export interface JEACloseSessionResponse {
+    session_id: string;
+    status: string;
+}
+export interface JEAListSessionsResponse {
+    sessions: RemoteTerminalSession[];
+    count: number;
+}
 export interface Subnet {
     id: string;
     name: string;

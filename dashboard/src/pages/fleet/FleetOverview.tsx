@@ -9,6 +9,7 @@ import { ErrorState, LoadingState } from '../../components/ui/states';
 import type { MetricId } from '../../data/types';
 import { METRIC_COLORS, METRIC_DISPLAY_NAMES } from '../../data/metrics';
 import { METRIC_IDS } from '../../data/types';
+import { formatTime } from '../../data/format';
 
 const KEY_METRICS: MetricId[] = [
   METRIC_IDS.CPU_TOTAL,
@@ -125,7 +126,7 @@ export const FleetOverview: React.FC = () => {
             Real-time infrastructure health across {subnets?.length || 0} subnets, {hostList.length} hosts
           </p>
           <p className="text-[10px] text-[#6B7789] mt-1">
-            Last updated: {lastUpdate ? lastUpdate.toLocaleTimeString() : 'â€”'}
+            Last updated: {lastUpdate ? formatTime(lastUpdate.getTime()) : 'â€”'}
           </p>
         </div>
         <div className="flex items-center gap-3">

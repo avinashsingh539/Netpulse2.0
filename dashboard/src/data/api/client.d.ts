@@ -1,5 +1,5 @@
 import type { DataSource } from './index';
-import type { Host, HostCreate, HostUpdate, Subnet, SubnetCreate, MetricPoint, MetricListResponse, FleetSummary, Alert, AlertRule, AlertRuleCreate, AlertSummary, EventRecord, Incident, Diagnostic, Probe, ProcessSnapshot, DiskPartition, LogEvent, SubnetInterfaceInventory, NetworkHealthResponse } from '../types';
+import type { Host, HostCreate, HostUpdate, Subnet, SubnetCreate, MetricPoint, MetricListResponse, FleetSummary, Alert, AlertRule, AlertRuleCreate, AlertSummary, EventRecord, Incident, Diagnostic, Probe, ProcessSnapshot, DiskPartition, LogEvent, SubnetInterfaceInventory, NetworkHealthResponse, JEAExecuteRequest, JEAExecuteResponse, JEASessionCreateRequest, JEASessionCreateResponse, JEAExecuteInSessionRequest, JEAExecuteInSessionResponse, JEACloseSessionResponse, JEAListSessionsResponse } from '../types';
 export declare class LiveDataSource implements DataSource {
     private client;
     private sessionToken;
@@ -19,6 +19,19 @@ export declare class LiveDataSource implements DataSource {
     listSubnetInterfaces(): Promise<SubnetInterfaceInventory[]>;
     createSubnet(subnet: SubnetCreate): Promise<Subnet>;
     listHosts(): Promise<Host[]>;
+    getRemoteHostState(hostId: string): Promise<import("../types").RemoteEndpointConfig>;
+    listRemoteJobs(hostId?: string): Promise<{
+        jobs: import('../types').RemoteActionJob[];
+        count: number;
+    }>;
+    listRemoteTerminalSessions(hostId?: string): Promise<{
+        sessions: import('../types').RemoteTerminalSession[];
+        count: number;
+    }>;
+    listRemoteHistory(hostId?: string, limit?: number): Promise<{
+        events: import('../types').RemoteAuditEvent[];
+        count: number;
+    }>;
     getHost(id: string): Promise<Host>;
     createHost(host: HostCreate): Promise<Host>;
     updateHost(id: string, updates: HostUpdate): Promise<Host>;
@@ -119,5 +132,10 @@ export declare class LiveDataSource implements DataSource {
     listProcessSnapshots(hostId: string): Promise<ProcessSnapshot[]>;
     listPartitions(hostId: string): Promise<DiskPartition[]>;
     listLogEvents(hostId: string): Promise<LogEvent[]>;
+    executeJEA(request: JEAExecuteRequest): Promise<JEAExecuteResponse>;
+    createJEASession(request: JEASessionCreateRequest): Promise<JEASessionCreateResponse>;
+    executeInJEASession(request: JEAExecuteInSessionRequest): Promise<JEAExecuteInSessionResponse>;
+    closeJEASession(sessionId: string): Promise<JEACloseSessionResponse>;
+    listJEASessions(hostId?: string): Promise<JEAListSessionsResponse>;
 }
 export declare const liveDataSource: LiveDataSource;

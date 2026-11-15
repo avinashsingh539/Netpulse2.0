@@ -13,6 +13,14 @@ import type {
   Alert,
   Incident,
   DiskPartition,
+  JEAExecuteRequest,
+  JEAExecuteResponse,
+  JEASessionCreateRequest,
+  JEASessionCreateResponse,
+  JEAExecuteInSessionRequest,
+  JEAExecuteInSessionResponse,
+  JEACloseSessionResponse,
+  JEAListSessionsResponse,
 } from '../types';
 
 const now = Date.now();
@@ -197,6 +205,62 @@ export class MockDataSource implements DataSource {
 
   async listLogEvents(_hostId: string) {
     return [];
+  }
+
+  async listProcesses(_hostId?: string) {
+    return [];
+  }
+
+  async listServices(_hostId?: string) {
+    return [];
+  }
+
+  async refreshProcessList() {
+    return [];
+  }
+
+  async refreshServiceList() {
+    return [];
+  }
+
+  async startService(_hostId: string, _serviceName: string) {
+    return { success: false, error: 'Not supported in mock mode' };
+  }
+
+  async stopService(_hostId: string, _serviceName: string) {
+    return { success: false, error: 'Not supported in mock mode' };
+  }
+
+  async restartService(_hostId: string, _serviceName: string) {
+    return { success: false, error: 'Not supported in mock mode' };
+  }
+
+  async terminateProcess(_hostId: string, _processId: number, _processName: string, _creationTime?: Date) {
+    return { success: false, error: 'Not supported in mock mode' };
+  }
+
+  async listJEASessions(_hostId?: string): Promise<JEAListSessionsResponse> {
+    return { sessions: [], count: 0 };
+  }
+
+  async createJEASession(request: JEASessionCreateRequest): Promise<JEASessionCreateResponse> {
+    return { session_id: '', host_id: request.host_id, hostname: 'mock-host', status: 'connected', execution_identity: 'LOCALSYSTEM', endpoint_name: 'NetPulseAdmin', expires_at: Date.now() + 3600000 };
+  }
+
+  async closeJEASession(sessionId: string): Promise<JEACloseSessionResponse> {
+    return { session_id: sessionId, status: 'closed' };
+  }
+
+  async executeInJEASession(request: JEAExecuteInSessionRequest): Promise<JEAExecuteInSessionResponse> {
+    return { session_id: request.session_id, function: request.function, success: false, output: ['Mock JEA session not available'], error: null, exit_code: 0 };
+  }
+
+  async executeJEA(request: JEAExecuteRequest): Promise<JEAExecuteResponse> {
+    return { host_id: request.host_id, hostname: 'mock-host', function: request.function, success: false, output: ['Mock JEA execute not available'], error: null, exit_code: 0 };
+  }
+
+  async pingJEASession(_sessionId: string) {
+    return { ok: false, age_ms: 0 };
   }
 }
 

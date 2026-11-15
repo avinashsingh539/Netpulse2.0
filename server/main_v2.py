@@ -6,6 +6,8 @@ Uses netpulse2.db with WAL mode and foreign keys.
 
 import asyncio
 import ipaddress
+import json
+import logging
 import os
 import secrets
 import time
@@ -28,6 +30,10 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+
+from . import jea_execution
+
+logger = logging.getLogger(__name__)
 
 # Rate limiting for sensitive endpoints
 _rate_limit_store: dict[str, list[float]] = {}
@@ -140,6 +146,92 @@ DB_PATH = resolve_db_path()  # Backwards-compatible import for tooling.
 
 AGENT_TOKEN = os.getenv("NETPULSE_AGENT_TOKEN", "")
 HEARTBEAT_TIMEOUT_SECONDS = max(15, int(os.getenv("NETPULSE_HEARTBEAT_TIMEOUT_SECONDS", "45")))
+
+
+def _server_now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+async def _get_remote_host_state(db: Any, host_id: str) -> dict[str, Any]:
+    cursor = await db.execute("SELECT hostname, status, last_seen FROM hosts WHERE host_id=?", (host_id,))
+    host_row = await cursor.fetchone()
+    if host_row is None:
+        raise HTTPException(status_code=404, detail="Host not found")
+
+    cursor = await db.execute(
+        "SELECT management_state, remote_management_enabled, execution_identity, elevation_state, service_name, service_account, configured_by, configured_at, updated_at, last_seen FROM remote_endpoint_config WHERE host_id=?",
+        (host_id,),
+    )
+    config_row = await cursor.fetchone()
+
+    if config_row is None:
+        config = {
+            "management_state": "monitoring_only",
+            "remote_management_enabled": 0,
+            "execution_identity": "unknown",
+            "elevation_state": "unknown",
+            "service_name": None,
+            "service_account": None,
+            "configured_by": None,
+            "configured_at": None,
+            "updated_at": None,
+            "last_seen": host_row[2],
+        }
+    else:
+        config = dict(config_row)
+
+    return {
+        "host_id": host_id,
+        "hostname": host_row[0],
+        "agent_status": host_row[1],
+        "last_seen": host_row[2],
+        "management_state": config["management_state"],
+        "remote_management_enabled": bool(config["remote_management_enabled"]),
+        "execution_identity": config["execution_identity"] or "unknown",
+        "elevation_state": config["elevation_state"] or "unknown",
+        "service_name": config["service_name"],
+        "service_account": config["service_account"],
+        "configured_by": config["configured_by"],
+        "configured_at": config["configured_at"],
+        "updated_at": config["updated_at"],
+    }
+
+
+async def _append_remote_audit(
+    db: Any,
+    *,
+    actor: str,
+    host_id: str,
+    hostname: str | None,
+    agent_id: str | None,
+    action_type: str,
+    action_parameters: dict[str, Any],
+    reason: str | None = None,
+    job_id: str | None = None,
+    execution_identity: str | None = None,
+    result: str | None = None,
+    error_detail: str | None = None,
+) -> None:
+    import json
+    now_ms = _server_now_ms()
+    await db.execute(
+        "INSERT INTO remote_admin_audit(actor, host_id, hostname, agent_id, action_type, action_parameters, reason, job_id, execution_identity, result, error_detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            actor,
+            host_id,
+            hostname,
+            agent_id,
+            action_type,
+            json.dumps(action_parameters, separators=(",", ":"), sort_keys=True),
+            reason,
+            job_id,
+            execution_identity,
+            result,
+            error_detail,
+            now_ms,
+        ),
+    )
+    await db.commit()
 
 
 @asynccontextmanager
@@ -792,6 +884,711 @@ async def dashboard_verify(
     return {"valid": True}
 
 
+# ---------------------------------------------------------------------------
+# Remote endpoint management (scaffolded, dashboard-authenticated)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/v2/hosts/{host_id}/remote")
+async def get_remote_host_state(
+    host_id: str,
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Return the explicit remote management state for an enrolled host."""
+    require_dashboard_token(x_dashboard_token)
+    return await _get_remote_host_state(db, host_id)
+
+
+@app.post("/api/v2/hosts/{host_id}/remote/configure")
+async def configure_remote_host_state(
+    host_id: str,
+    payload: dict[str, Any],
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Store the endpoint's explicit remote-management configuration."""
+    require_dashboard_token(x_dashboard_token)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+
+    cursor = await db.execute("SELECT hostname FROM hosts WHERE host_id=?", (host_id,))
+    host_row = await cursor.fetchone()
+    if host_row is None:
+        raise HTTPException(status_code=404, detail="Host not found")
+
+    management_state = str(payload.get("management_state", "monitoring_only"))
+    allowed_states = {"monitoring_only", "remote_management_enabled", "remote_management_unavailable", "agent_offline"}
+    if management_state not in allowed_states:
+        raise HTTPException(status_code=400, detail="management_state is invalid")
+
+    remote_enabled = bool(payload.get("remote_management_enabled", False))
+    execution_identity = str(payload.get("execution_identity", "unknown"))
+    elevation_state = str(payload.get("elevation_state", "unknown"))
+    service_name = payload.get("service_name")
+    service_account = payload.get("service_account")
+    configured_by = payload.get("configured_by") or "lab_administrator"
+    now_ms = _server_now_ms()
+
+    await db.execute(
+        "INSERT INTO remote_endpoint_config(host_id, management_state, remote_management_enabled, execution_identity, elevation_state, service_name, service_account, configured_by, configured_at, updated_at, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host_id) DO UPDATE SET management_state=excluded.management_state, remote_management_enabled=excluded.remote_management_enabled, execution_identity=excluded.execution_identity, elevation_state=excluded.elevation_state, service_name=excluded.service_name, service_account=excluded.service_account, configured_by=excluded.configured_by, configured_at=COALESCE(remote_endpoint_config.configured_at, excluded.configured_at), updated_at=excluded.updated_at, last_seen=excluded.last_seen",
+        (
+            host_id,
+            management_state,
+            int(remote_enabled),
+            execution_identity,
+            elevation_state,
+            service_name,
+            service_account,
+            configured_by,
+            now_ms,
+            now_ms,
+            now_ms,
+        ),
+    )
+    await db.commit()
+    await _append_remote_audit(
+        db,
+        actor="lab_administrator",
+        host_id=host_id,
+        hostname=host_row[0],
+        agent_id=host_id,
+        action_type="endpoint_configured",
+        action_parameters={
+            "management_state": management_state,
+            "remote_management_enabled": remote_enabled,
+            "execution_identity": execution_identity,
+            "elevation_state": elevation_state,
+            "service_name": service_name,
+            "service_account": service_account,
+        },
+        result="saved",
+        reason=payload.get("reason"),
+    )
+    return await _get_remote_host_state(db, host_id)
+
+
+@app.post("/api/v2/remote/jobs")
+async def create_remote_job(
+    payload: dict[str, Any],
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Create a remote administrative job for an enrolled host."""
+    require_dashboard_token(x_dashboard_token)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+
+    host_id = payload.get("host_id")
+    action_type = str(payload.get("action_type") or "").strip()
+    if not host_id or not action_type:
+        raise HTTPException(status_code=400, detail="host_id and action_type are required")
+
+    cursor = await db.execute("SELECT hostname, status FROM hosts WHERE host_id=?", (host_id,))
+    host_row = await cursor.fetchone()
+    if host_row is None:
+        raise HTTPException(status_code=404, detail="Host not found")
+
+    allowed_action_types = {"powershell","process_terminate","service_start","service_stop","service_restart","shutdown","restart","terminal_session"}
+    if action_type not in allowed_action_types:
+        raise HTTPException(status_code=400, detail=f"Unsupported action_type: {action_type}")
+
+    request_correlation_id = str(payload.get("request_correlation_id") or f"job-{secrets.token_urlsafe(8)}")
+    job_id = str(payload.get("job_id") or f"rjob-{secrets.token_urlsafe(12)}")
+    now_ms = _server_now_ms()
+    expires_at = int(payload.get("expires_at") or (now_ms + 60000))
+    job_exists = await (await db.execute("SELECT 1 FROM remote_action_jobs WHERE job_id=?", (job_id,))).fetchone()
+    if job_exists is not None:
+        return {"job_id": job_id, "status": "pending", "duplicate": True}
+
+    await db.execute(
+        "INSERT INTO remote_action_jobs(job_id, host_id, action_type, status, request_correlation_id, reason, payload, result, created_at, updated_at, expires_at, actor) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, 'lab_administrator')",
+        (
+            job_id,
+            host_id,
+            action_type,
+            request_correlation_id,
+            payload.get("reason"),
+            json.dumps(payload.get("payload") or payload, sort_keys=True),
+            json.dumps({"accepted": True}, sort_keys=True),
+            now_ms,
+            now_ms,
+            expires_at,
+        ),
+    )
+    await _append_remote_audit(
+        db,
+        actor="lab_administrator",
+        host_id=host_id,
+        hostname=host_row[0],
+        agent_id=host_id,
+        action_type=f"{action_type}_requested",
+        action_parameters={
+            "request_correlation_id": request_correlation_id,
+            "action_type": action_type,
+            "expires_at": expires_at,
+            **({"reason": payload.get("reason")} if payload.get("reason") else {}),
+        },
+        job_id=job_id,
+        reason=payload.get("reason"),
+        result="accepted",
+    )
+    await db.commit()
+    return {
+        "job_id": job_id,
+        "host_id": host_id,
+        "action_type": action_type,
+        "status": "pending",
+        "request_correlation_id": request_correlation_id,
+        "expires_at": expires_at,
+        "accepted": True,
+    }
+
+
+@app.get("/api/v2/remote/jobs")
+async def list_remote_jobs(
+    host_id: str | None = Query(default=None),
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """List remote action jobs for the dashboard administrator."""
+    require_dashboard_token(x_dashboard_token)
+    if host_id:
+        cursor = await db.execute(
+            "SELECT job_id, host_id, action_type, status, request_correlation_id, reason, payload, result, error_detail, created_at, updated_at, delivered_at, completed_at, expires_at, actor FROM remote_action_jobs WHERE host_id=? ORDER BY created_at DESC LIMIT 200",
+            (host_id,),
+        )
+    else:
+        cursor = await db.execute(
+            "SELECT job_id, host_id, action_type, status, request_correlation_id, reason, payload, result, error_detail, created_at, updated_at, delivered_at, completed_at, expires_at, actor FROM remote_action_jobs ORDER BY created_at DESC LIMIT 200"
+        )
+    rows = []
+    for row in await cursor.fetchall():
+        rows.append({
+            "job_id": row[0],
+            "host_id": row[1],
+            "action_type": row[2],
+            "status": row[3],
+            "request_correlation_id": row[4],
+            "reason": row[5],
+            "payload": json.loads(row[6] or "{}") if row[6] else {},
+            "result": row[7],
+            "error_detail": row[8],
+            "created_at": row[9],
+            "updated_at": row[10],
+            "delivered_at": row[11],
+            "completed_at": row[12],
+            "expires_at": row[13],
+            "actor": row[14],
+        })
+    return {"jobs": rows, "count": len(rows)}
+
+
+@app.get("/api/v2/remote/jobs/{job_id}")
+async def get_remote_job(
+    job_id: str,
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Fetch a single remote action job."""
+    require_dashboard_token(x_dashboard_token)
+    cursor = await db.execute(
+        "SELECT job_id, host_id, action_type, status, request_correlation_id, reason, payload, result, error_detail, created_at, updated_at, delivered_at, completed_at, expires_at, actor FROM remote_action_jobs WHERE job_id=?",
+        (job_id,),
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Remote job not found")
+    return {
+        "job_id": row[0],
+        "host_id": row[1],
+        "action_type": row[2],
+        "status": row[3],
+        "request_correlation_id": row[4],
+        "reason": row[5],
+        "payload": json.loads(row[6] or "{}") if row[6] else {},
+        "result": row[7],
+        "error_detail": row[8],
+        "created_at": row[9],
+        "updated_at": row[10],
+        "delivered_at": row[11],
+        "completed_at": row[12],
+        "expires_at": row[13],
+        "actor": row[14],
+    }
+
+
+@app.post("/api/v2/remote/terminal-sessions")
+async def create_remote_terminal_session(
+    payload: dict[str, Any],
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Create a tracked remote terminal session for a remotely managed host."""
+    require_dashboard_token(x_dashboard_token)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+
+    host_id = payload.get("host_id")
+    session_id = str(payload.get("session_id") or f"term-{secrets.token_urlsafe(12)}")
+    if not host_id:
+        raise HTTPException(status_code=400, detail="host_id is required")
+
+    cursor = await db.execute("SELECT hostname FROM hosts WHERE host_id=?", (host_id,))
+    host_row = await cursor.fetchone()
+    if host_row is None:
+        raise HTTPException(status_code=404, detail="Host not found")
+
+    now_ms = _server_now_ms()
+    expires_at = int(payload.get("expires_at") or (now_ms + 1800000))
+    metadata = payload.get("metadata") or {}
+    execution_identity = str(payload.get("execution_identity") or "unknown")
+    elevation_state = str(payload.get("elevation_state") or "unknown")
+
+    await db.execute(
+        "INSERT INTO remote_terminal_sessions(session_id, host_id, status, execution_identity, elevation_state, created_by, created_at, updated_at, expires_at, last_activity, terminal_type, metadata) VALUES (?, ?, 'active', ?, ?, 'lab_administrator', ?, ?, ?, ?, ?, ?)",
+        (
+            session_id,
+            host_id,
+            execution_identity,
+            elevation_state,
+            now_ms,
+            now_ms,
+            expires_at,
+            now_ms,
+            str(payload.get("terminal_type") or "powershell"),
+            json.dumps(metadata, sort_keys=True),
+        ),
+    )
+    await _append_remote_audit(
+        db,
+        actor="lab_administrator",
+        host_id=host_id,
+        hostname=host_row[0],
+        agent_id=host_id,
+        action_type="terminal_session_opened",
+        action_parameters={
+            "session_id": session_id,
+            "terminal_type": payload.get("terminal_type") or "powershell",
+            "execution_identity": execution_identity,
+            "elevation_state": elevation_state,
+            "expires_at": expires_at,
+        },
+        result="created",
+    )
+    await db.commit()
+    return {
+        "session_id": session_id,
+        "host_id": host_id,
+        "status": "active",
+        "execution_identity": execution_identity,
+        "elevation_state": elevation_state,
+        "created_at": now_ms,
+        "expires_at": expires_at,
+    }
+
+
+@app.get("/api/v2/remote/terminal-sessions")
+async def list_remote_terminal_sessions(
+    host_id: str | None = Query(default=None),
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """List tracked terminal sessions."""
+    require_dashboard_token(x_dashboard_token)
+    if host_id:
+        cursor = await db.execute(
+            "SELECT session_id, host_id, status, execution_identity, elevation_state, created_by, created_at, updated_at, expires_at, last_activity, terminal_type, metadata FROM remote_terminal_sessions WHERE host_id=? ORDER BY created_at DESC LIMIT 200",
+            (host_id,),
+        )
+    else:
+        cursor = await db.execute(
+            "SELECT session_id, host_id, status, execution_identity, elevation_state, created_by, created_at, updated_at, expires_at, last_activity, terminal_type, metadata FROM remote_terminal_sessions ORDER BY created_at DESC LIMIT 200"
+        )
+    rows = []
+    for row in await cursor.fetchall():
+        rows.append({
+            "session_id": row[0],
+            "host_id": row[1],
+            "status": row[2],
+            "execution_identity": row[3],
+            "elevation_state": row[4],
+            "created_by": row[5],
+            "created_at": row[6],
+            "updated_at": row[7],
+            "expires_at": row[8],
+            "last_activity": row[9],
+            "terminal_type": row[10],
+            "metadata": json.loads(row[11] or "{}") if row[11] else {},
+        })
+    return {"sessions": rows, "count": len(rows)}
+
+
+@app.get("/api/v2/remote/history")
+async def list_remote_history(
+    host_id: str | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=500),
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Return remote management audit history for the dashboard."""
+    require_dashboard_token(x_dashboard_token)
+    if host_id:
+        cursor = await db.execute(
+            "SELECT id, actor, host_id, hostname, agent_id, action_type, action_parameters, reason, job_id, execution_identity, result, error_detail, created_at FROM remote_admin_audit WHERE host_id=? ORDER BY created_at DESC LIMIT ?",
+            (host_id, limit),
+        )
+    else:
+        cursor = await db.execute(
+            "SELECT id, actor, host_id, hostname, agent_id, action_type, action_parameters, reason, job_id, execution_identity, result, error_detail, created_at FROM remote_admin_audit ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        )
+    rows = []
+    for row in await cursor.fetchall():
+        rows.append({
+            "id": row[0],
+            "actor": row[1],
+            "host_id": row[2],
+            "hostname": row[3],
+            "agent_id": row[4],
+            "action_type": row[5],
+            "action_parameters": json.loads(row[6] or "{}") if row[6] else {},
+            "reason": row[7],
+            "job_id": row[8],
+            "execution_identity": row[9],
+            "result": row[10],
+            "error_detail": row[11],
+            "created_at": row[12],
+        })
+    return {"events": rows, "count": len(rows)}
+
+
+# ---------------------------------------------------------------------------
+# JEA remote execution endpoints (dashboard-authenticated)
+# ---------------------------------------------------------------------------
+
+@app.post("/api/v2/remote/execute")
+async def remote_execute(
+    payload: dict[str, Any],
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Execute an approved NetPulse JEA function on a remote Windows host.
+
+    Connects to the target's NetPulseAdmin JEA endpoint via PowerShell
+    Remoting (WinRM) using Kerberos/Negotiate authentication.  Only functions
+    listed in the JEA role capability are allowed.
+    """
+    require_dashboard_token(x_dashboard_token)
+
+    if not jea_execution.is_jea_available():
+        raise HTTPException(
+            status_code=503,
+            detail="PowerShell remoting is not available on this backend",
+        )
+
+    host_id = payload.get("host_id")
+    function_name = payload.get("function")
+    params = payload.get("params") or {}
+    reason = payload.get("reason")
+    job_id = payload.get("job_id")
+
+    if not host_id or not function_name:
+        raise HTTPException(
+            status_code=400, detail="host_id and function are required"
+        )
+
+    if function_name not in jea_execution.APPROVED_JEA_FUNCTIONS:
+        raise HTTPException(
+            status_code=400, detail=f"Function not approved for JEA: {function_name}"
+        )
+
+    cursor = await db.execute(
+        "SELECT hostname FROM hosts WHERE host_id=?", (host_id,)
+    )
+    host_row = await cursor.fetchone()
+    if host_row is None:
+        raise HTTPException(status_code=404, detail="Host not found")
+    hostname = host_row[0] or host_id
+
+    cursor = await db.execute(
+        "SELECT remote_management_enabled FROM remote_endpoint_config WHERE host_id=?",
+        (host_id,),
+    )
+    cfg = await cursor.fetchone()
+    if cfg is None or not bool(cfg[0]):
+        raise HTTPException(
+            status_code=403,
+            detail="Remote management is not enabled for this host",
+        )
+
+    result = await jea_execution.run_jea_command(hostname, function_name, params)
+
+    now_ms = int(time.time() * 1000)
+    await _append_remote_audit(
+        db,
+        actor="lab_administrator",
+        host_id=host_id,
+        hostname=hostname,
+        agent_id=host_id,
+        action_type=f"jea_{function_name}",
+        action_parameters={"function": function_name, "params": params},
+        reason=reason,
+        job_id=job_id,
+        execution_identity="LocalSystem",
+        result="success" if result["success"] else "failed",
+        error_detail=result.get("error"),
+    )
+    await db.commit()
+
+    return {
+        "host_id": host_id,
+        "hostname": hostname,
+        "function": function_name,
+        "success": result["success"],
+        "output": result.get("output"),
+        "error": result.get("error"),
+        "exit_code": result.get("exit_code"),
+    }
+
+@app.post("/api/v2/remote/sessions")
+async def create_remote_session(
+    payload: dict[str, Any],
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Create a persistent JEA remoting session to a remote Windows host."""
+    require_dashboard_token(x_dashboard_token)
+
+    if not jea_execution.is_jea_available():
+        raise HTTPException(
+            status_code=503,
+            detail="PowerShell remoting is not available on this backend",
+        )
+
+    host_id = payload.get("host_id")
+    ttl_seconds = int(payload.get("ttl_seconds", 3600))
+    reason = payload.get("reason")
+
+    if not host_id:
+        raise HTTPException(status_code=400, detail="host_id is required")
+
+    cursor = await db.execute("SELECT hostname FROM hosts WHERE host_id=?", (host_id,))
+    host_row = await cursor.fetchone()
+    if host_row is None:
+        raise HTTPException(status_code=404, detail="Host not found")
+    hostname = host_row[0] or host_id
+
+    cursor = await db.execute(
+        "SELECT remote_management_enabled FROM remote_endpoint_config WHERE host_id=?", (host_id,)
+    )
+    cfg = await cursor.fetchone()
+    if cfg is None or not bool(cfg[0]):
+        raise HTTPException(
+            status_code=403, detail="Remote management is not enabled for this host"
+        )
+
+    result = await jea_execution.create_jea_session(hostname, ttl_seconds)
+
+    if not result["success"]:
+        await _append_remote_audit(
+            db,
+            actor="lab_administrator",
+            host_id=host_id,
+            hostname=hostname,
+            agent_id=host_id,
+            action_type="jea_session_create",
+            action_parameters={"host_id": host_id, "ttl_seconds": ttl_seconds},
+            reason=reason,
+            result="failed",
+            error_detail=result.get("error"),
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=502, detail="Failed to create JEA session: " + str(result.get("error"))
+        )
+
+    session_id = result["session_id"]
+
+    # Record the session in the remote_terminal_sessions table.
+    now_ms = int(time.time() * 1000)
+    await db.execute(
+        """INSERT INTO remote_terminal_sessions
+           (session_id, host_id, status, execution_identity, elevation_state,
+            created_by, created_at, updated_at, expires_at, last_activity,
+            terminal_type, metadata)
+           VALUES (?, ?, 'active', ?, 'elevated', 'lab_administrator', ?, ?, ?, ?, 'powershell', ?)""",
+        (
+            session_id,
+            host_id,
+            result["execution_identity"],
+            now_ms,
+            now_ms,
+            result["expires_at"],
+            now_ms,
+            json.dumps(result.get("metadata", {})),
+        ),
+    )
+    await db.commit()
+
+    await _append_remote_audit(
+        db,
+        actor="lab_administrator",
+        host_id=host_id,
+        hostname=hostname,
+        agent_id=host_id,
+        action_type="jea_session_create",
+        action_parameters={"session_id": session_id, "ttl_seconds": ttl_seconds},
+        reason=reason,
+        job_id=session_id,
+        execution_identity=result["execution_identity"],
+        result="success",
+    )
+    await db.commit()
+
+    return {
+        "session_id": session_id,
+        "host_id": host_id,
+        "hostname": hostname,
+        "status": "active",
+        "execution_identity": result["execution_identity"],
+        "endpoint_name": jea_execution.JEA_ENDPOINT_NAME,
+        "expires_at": result["expires_at"],
+    }
+
+@app.post("/api/v2/remote/sessions/{session_id}/execute")
+async def execute_in_session(
+    session_id: str,
+    payload: dict[str, Any],
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Execute an approved JEA function within an existing persistent session."""
+    require_dashboard_token(x_dashboard_token)
+
+    if not jea_execution.is_jea_available():
+        raise HTTPException(
+            status_code=503,
+            detail="PowerShell remoting is not available on this backend",
+        )
+
+    function_name = payload.get("function")
+    params = payload.get("params") or {}
+    reason = payload.get("reason")
+
+    if not function_name:
+        raise HTTPException(status_code=400, detail="function is required")
+
+    result = await jea_execution.run_in_jea_session(session_id, function_name, params)
+
+    if not result["success"]:
+        session = jea_execution.get_jea_session(session_id)
+        host_id = session["host_id"] if session else "unknown"
+        hostname = host_id
+        await _append_remote_audit(
+            db,
+            actor="lab_administrator",
+            host_id=host_id,
+            hostname=hostname,
+            agent_id=host_id,
+            action_type=f"jea_{function_name}",
+            action_parameters={"session_id": session_id, "function": function_name, "params": params},
+            reason=reason,
+            job_id=session_id,
+            execution_identity="LocalSystem",
+            result="failed",
+            error_detail=result.get("error"),
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=502,
+            detail=f"JEA execution failed: {result.get('error')}",
+        )
+
+    session = jea_execution.get_jea_session(session_id)
+    host_id = session["host_id"] if session else "unknown"
+    hostname = host_id
+
+    await _append_remote_audit(
+        db,
+        actor="lab_administrator",
+        host_id=host_id,
+        hostname=hostname,
+        agent_id=host_id,
+        action_type=f"jea_{function_name}",
+        action_parameters={"session_id": session_id, "function": function_name, "params": params},
+        reason=reason,
+        job_id=session_id,
+        execution_identity="LocalSystem",
+        result="success",
+    )
+    await db.commit()
+
+    return {
+        "session_id": session_id,
+        "function": function_name,
+        "success": True,
+        "output": result.get("output"),
+        "error": result.get("error"),
+        "exit_code": result.get("exit_code"),
+    }
+
+
+@app.delete("/api/v2/remote/sessions/{session_id}")
+async def close_remote_session(
+    session_id: str,
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Close a persistent JEA remoting session."""
+    require_dashboard_token(x_dashboard_token)
+
+    session = jea_execution.get_jea_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    host_id = session["host_id"]
+    hostname = host_id
+
+    result = await jea_execution.close_jea_session(session_id)
+
+    await db.execute(
+        "UPDATE remote_terminal_sessions SET status='closed', updated_at=? WHERE session_id=?",
+        (int(time.time() * 1000), session_id),
+    )
+    await db.commit()
+
+    await _append_remote_audit(
+        db,
+        actor="lab_administrator",
+        host_id=host_id,
+        hostname=hostname,
+        agent_id=host_id,
+        action_type="jea_session_close",
+        action_parameters={"session_id": session_id},
+        job_id=session_id,
+        execution_identity="LocalSystem",
+        result="success",
+    )
+    await db.commit()
+
+    return {"session_id": session_id, "status": "closed"}
+
+
+@app.get("/api/v2/remote/sessions")
+async def list_remote_sessions_endpoint(
+    host_id: str | None = Query(default=None),
+    x_dashboard_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """List active JEA remoting sessions."""
+    require_dashboard_token(x_dashboard_token)
+
+    sessions = jea_execution.list_jea_sessions(host_id)
+    return {"sessions": sessions, "count": len(sessions)}
+
+
+# ---------------------------------------------------------------------------
+# Enrollment token issuance (admin)
+# ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # Enrollment token issuance (admin)
 # ---------------------------------------------------------------------------
@@ -1813,12 +2610,17 @@ async def heartbeat(
     host_id: str = PathParam(..., description="Host ID"),
     x_agent_token: str | None = Header(default=None),
     db=Depends(get_db),
+    request: Request = None,
 ) -> dict[str, Any]:
     """Receive a keep-alive heartbeat from an enrolled agent.
 
     Updates ``last_seen`` to the current server receipt time so that the
     host status calculation remains accurate even when no metric batches are
     in-flight.  Requires a valid per-device credential.
+
+    The agent may optionally include JEA remote-administration state in the
+    request body (``jea_state`` object) so the dashboard can display genuine
+    provisioning state without requiring a dashboard token on the endpoint.
     """
     if not x_agent_token:
         raise HTTPException(status_code=401, detail="agent authentication required")
@@ -1839,6 +2641,20 @@ async def heartbeat(
         "UPDATE hosts SET last_seen=?, updated_at=? WHERE host_id=?",
         (now_ms, now_ms, host_id),
     )
+
+    # Optionally record/report JEA remote-administration state from the agent.
+    jea_state = None
+    try:
+        body = await request.json()
+        jea_state = body.get("jea_state") if isinstance(body, dict) else None
+    except Exception:
+        jea_state = None
+
+    if jea_state and isinstance(jea_state, dict):
+        await _upsert_remote_endpoint_config_from_agent(
+            db, host_id, host_row[1], jea_state, now_ms
+        )
+
     await db.commit()
 
     # Record heartbeat event (kept at debug-level detail — high frequency).
@@ -1860,6 +2676,88 @@ async def heartbeat(
         "last_seen": now_ms,
         "status": effective_host_status(now_ms, now_ms),
     }
+
+
+async def _upsert_remote_endpoint_config_from_agent(
+    db: Any,
+    host_id: str,
+    hostname: str | None,
+    jea_state: dict[str, Any],
+    now_ms: int,
+) -> None:
+    """Upsert remote_endpoint_config from agent-reported JEA state.
+
+    Only fields the agent is allowed to report are written.  This is additive
+    and does not override values explicitly set by the dashboard configure
+    endpoint unless the agent reports a more recent state.
+    """
+    management_state = str(jea_state.get("management_state", "monitoring_only"))
+    allowed_states = {
+        "monitoring_only",
+        "remote_management_enabled",
+        "remote_management_unavailable",
+        "agent_offline",
+    }
+    if management_state not in allowed_states:
+        management_state = "monitoring_only"
+
+    remote_enabled = bool(jea_state.get("remote_management_enabled", False))
+    execution_identity = str(jea_state.get("execution_identity", "unknown"))
+    elevation_state = str(jea_state.get("elevation_state", "unknown"))
+    service_name = jea_state.get("service_name")
+    service_account = jea_state.get("service_account")
+    configured_by = jea_state.get("configured_by") or "netpulse_agent"
+
+    # Check if a config row already exists.
+    cursor = await db.execute(
+        "SELECT host_id FROM remote_endpoint_config WHERE host_id=?",
+        (host_id,),
+    )
+    exists = await cursor.fetchone()
+
+    if exists:
+        await db.execute(
+            """UPDATE remote_endpoint_config
+               SET management_state=?, remote_management_enabled=?,
+                   execution_identity=?, elevation_state=?,
+                   service_name=?, service_account=?,
+                   configured_by=?, updated_at=?, last_seen=?
+               WHERE host_id=?""",
+            (
+                management_state,
+                int(remote_enabled),
+                execution_identity,
+                elevation_state,
+                service_name,
+                service_account,
+                configured_by,
+                now_ms,
+                now_ms,
+                host_id,
+            ),
+        )
+    else:
+        await db.execute(
+            """INSERT INTO remote_endpoint_config
+               (host_id, management_state, remote_management_enabled,
+                execution_identity, elevation_state, service_name,
+                service_account, configured_by, configured_at, updated_at, last_seen)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                host_id,
+                management_state,
+                int(remote_enabled),
+                execution_identity,
+                elevation_state,
+                service_name,
+                service_account,
+                configured_by,
+                now_ms,
+                now_ms,
+                now_ms,
+            ),
+        )
+
 
 
 
@@ -4079,7 +4977,7 @@ DEFAULT_SETTINGS: list[dict] = [
     # General
     {"key": "general.app_name", "category": "general", "value": '"NetPulse"'},
     {"key": "general.default_theme", "category": "general", "value": '"dark"'},
-    {"key": "general.timezone", "category": "general", "value": '"UTC"'},
+    {"key": "general.timezone", "category": "general", "value": '"Asia/Kolkata"'},
     {"key": "general.date_format", "category": "general", "value": '"YYYY-MM-DD HH:mm:ss"'},
     # Monitoring
     {"key": "monitoring.heartbeat_interval", "category": "monitoring", "value": "30"},

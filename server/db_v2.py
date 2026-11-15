@@ -10,12 +10,13 @@ Timestamps are stored as UTC epoch milliseconds (integer).
 #     settings, notification_channels; interface_inventory gains prefix_len/netmask;
 #     subnets gains discovery_source/gateway/discovered_at columns
 # v8: retain per-IP subnet membership, last discovery time, and adapter discovery policy
+# v9: add remote endpoint configuration, jobs, terminal sessions, and remote audit tables
 
 import aiosqlite
 import time
 from pathlib import Path
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -492,6 +493,91 @@ CREATE TABLE IF NOT EXISTS ingest_batches (
 CREATE INDEX IF NOT EXISTS idx_ingest_batches_host_id ON ingest_batches(host_id);
 CREATE INDEX IF NOT EXISTS idx_ingest_batches_status ON ingest_batches(status);
 
+-- Remote endpoint management configuration.
+CREATE TABLE IF NOT EXISTS remote_endpoint_config (
+    host_id TEXT PRIMARY KEY,
+    management_state TEXT NOT NULL DEFAULT 'monitoring_only'
+        CHECK(management_state IN ('monitoring_only', 'remote_management_enabled', 'remote_management_unavailable', 'agent_offline')),
+    remote_management_enabled INTEGER NOT NULL DEFAULT 0,
+    execution_identity TEXT NOT NULL DEFAULT 'unknown',
+    elevation_state TEXT NOT NULL DEFAULT 'unknown',
+    service_name TEXT,
+    service_account TEXT,
+    configured_by TEXT,
+    configured_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    last_seen INTEGER,
+    FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_remote_endpoint_config_state ON remote_endpoint_config(management_state);
+CREATE INDEX IF NOT EXISTS idx_remote_endpoint_config_enabled ON remote_endpoint_config(remote_management_enabled);
+
+-- Remote action jobs (dashboard -> agent -> Windows operation -> result)
+CREATE TABLE IF NOT EXISTS remote_action_jobs (
+    job_id TEXT PRIMARY KEY,
+    host_id TEXT NOT NULL,
+    action_type TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending', 'delivered', 'running', 'completed', 'failed', 'cancelled', 'expired')),
+    request_correlation_id TEXT,
+    reason TEXT,
+    payload TEXT NOT NULL DEFAULT '{}',
+    result TEXT,
+    error_detail TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    delivered_at INTEGER,
+    completed_at INTEGER,
+    expires_at INTEGER,
+    actor TEXT NOT NULL DEFAULT 'lab_administrator',
+    FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_remote_action_jobs_host_id ON remote_action_jobs(host_id);
+CREATE INDEX IF NOT EXISTS idx_remote_action_jobs_status ON remote_action_jobs(status);
+CREATE INDEX IF NOT EXISTS idx_remote_action_jobs_created_at ON remote_action_jobs(created_at);
+CREATE INDEX IF NOT EXISTS idx_remote_action_jobs_expires_at ON remote_action_jobs(expires_at);
+
+-- Remote terminal sessions.
+CREATE TABLE IF NOT EXISTS remote_terminal_sessions (
+    session_id TEXT PRIMARY KEY,
+    host_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK(status IN ('active', 'closed', 'expired', 'terminated')),
+    execution_identity TEXT NOT NULL DEFAULT 'unknown',
+    elevation_state TEXT NOT NULL DEFAULT 'unknown',
+    created_by TEXT NOT NULL DEFAULT 'lab_administrator',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    last_activity INTEGER,
+    terminal_type TEXT NOT NULL DEFAULT 'powershell',
+    metadata TEXT NOT NULL DEFAULT '{}',
+    FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_remote_terminal_sessions_host_id ON remote_terminal_sessions(host_id);
+CREATE INDEX IF NOT EXISTS idx_remote_terminal_sessions_status ON remote_terminal_sessions(status);
+CREATE INDEX IF NOT EXISTS idx_remote_terminal_sessions_expires_at ON remote_terminal_sessions(expires_at);
+
+-- Remote management audit log.
+CREATE TABLE IF NOT EXISTS remote_admin_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor TEXT NOT NULL,
+    host_id TEXT NOT NULL,
+    hostname TEXT,
+    agent_id TEXT,
+    action_type TEXT NOT NULL,
+    action_parameters TEXT NOT NULL DEFAULT '{}',
+    reason TEXT,
+    job_id TEXT,
+    execution_identity TEXT,
+    result TEXT,
+    error_detail TEXT,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_remote_admin_audit_host_id ON remote_admin_audit(host_id);
+CREATE INDEX IF NOT EXISTS idx_remote_admin_audit_created_at ON remote_admin_audit(created_at);
+
 -- Device credentials (agent authentication)
 CREATE TABLE IF NOT EXISTS device_credentials (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -759,6 +845,83 @@ async def initialize(db_path: str) -> None:
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )""",
+            """CREATE TABLE IF NOT EXISTS remote_endpoint_config (
+                host_id TEXT PRIMARY KEY,
+                management_state TEXT NOT NULL DEFAULT 'monitoring_only'
+                    CHECK(management_state IN ('monitoring_only', 'remote_management_enabled', 'remote_management_unavailable', 'agent_offline')),
+                remote_management_enabled INTEGER NOT NULL DEFAULT 0,
+                execution_identity TEXT NOT NULL DEFAULT 'unknown',
+                elevation_state TEXT NOT NULL DEFAULT 'unknown',
+                service_name TEXT,
+                service_account TEXT,
+                configured_by TEXT,
+                configured_at INTEGER,
+                updated_at INTEGER NOT NULL,
+                last_seen INTEGER,
+                FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_remote_endpoint_config_state ON remote_endpoint_config(management_state)",
+            "CREATE INDEX IF NOT EXISTS idx_remote_endpoint_config_enabled ON remote_endpoint_config(remote_management_enabled)",
+            """CREATE TABLE IF NOT EXISTS remote_action_jobs (
+                job_id TEXT PRIMARY KEY,
+                host_id TEXT NOT NULL,
+                action_type TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending', 'delivered', 'running', 'completed', 'failed', 'cancelled', 'expired')),
+                request_correlation_id TEXT,
+                reason TEXT,
+                payload TEXT NOT NULL DEFAULT '{}',
+                result TEXT,
+                error_detail TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                delivered_at INTEGER,
+                completed_at INTEGER,
+                expires_at INTEGER,
+                actor TEXT NOT NULL DEFAULT 'lab_administrator',
+                FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_remote_action_jobs_host_id ON remote_action_jobs(host_id)",
+            "CREATE INDEX IF NOT EXISTS idx_remote_action_jobs_status ON remote_action_jobs(status)",
+            "CREATE INDEX IF NOT EXISTS idx_remote_action_jobs_created_at ON remote_action_jobs(created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_remote_action_jobs_expires_at ON remote_action_jobs(expires_at)",
+            """CREATE TABLE IF NOT EXISTS remote_terminal_sessions (
+                session_id TEXT PRIMARY KEY,
+                host_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active'
+                    CHECK(status IN ('active', 'closed', 'expired', 'terminated')),
+                execution_identity TEXT NOT NULL DEFAULT 'unknown',
+                elevation_state TEXT NOT NULL DEFAULT 'unknown',
+                created_by TEXT NOT NULL DEFAULT 'lab_administrator',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                expires_at INTEGER,
+                last_activity INTEGER,
+                terminal_type TEXT NOT NULL DEFAULT 'powershell',
+                metadata TEXT NOT NULL DEFAULT '{}',
+                FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_remote_terminal_sessions_host_id ON remote_terminal_sessions(host_id)",
+            "CREATE INDEX IF NOT EXISTS idx_remote_terminal_sessions_status ON remote_terminal_sessions(status)",
+            "CREATE INDEX IF NOT EXISTS idx_remote_terminal_sessions_expires_at ON remote_terminal_sessions(expires_at)",
+            """CREATE TABLE IF NOT EXISTS remote_admin_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor TEXT NOT NULL,
+                host_id TEXT NOT NULL,
+                hostname TEXT,
+                agent_id TEXT,
+                action_type TEXT NOT NULL,
+                action_parameters TEXT NOT NULL DEFAULT '{}',
+                reason TEXT,
+                job_id TEXT,
+                execution_identity TEXT,
+                result TEXT,
+                error_detail TEXT,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_remote_admin_audit_host_id ON remote_admin_audit(host_id)",
+            "CREATE INDEX IF NOT EXISTS idx_remote_admin_audit_created_at ON remote_admin_audit(created_at)",
         ]
         for sql in phase2_tables:
             try:

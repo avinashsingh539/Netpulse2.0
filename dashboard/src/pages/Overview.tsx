@@ -3,6 +3,7 @@ import { Activity, AlertTriangle, Monitor, RefreshCw, Server, Wifi } from 'lucid
 import { Link } from 'react-router-dom';
 import { liveDataSource } from '../data/api/client';
 import type { Alert, FleetSummary, Host } from '../data/types';
+import { formatTime } from '../data/format';
 import { EmptyState, ErrorState, LoadingState, PageHeader, Panel, StatusBadge, formatTimestamp } from '../components/ui/PagePrimitives';
 
 function Kpi({ label, value, icon: Icon, tone }: { label: string; value: number | string; icon: typeof Monitor; tone: string }) {
@@ -53,7 +54,7 @@ export default function Overview() {
       <Kpi label="Active alerts" value={summary?.active_alerts ?? 0} icon={AlertTriangle} tone="bg-[var(--color-critical-bg)] text-[var(--color-critical)]" />
     </div>
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.5fr_1fr]">
-      <Panel title="Host inventory" subtitle={`Last refreshed ${updatedAt ? new Date(updatedAt).toLocaleTimeString() : '—'}`}>
+      <Panel title="Host inventory" subtitle={`Last refreshed ${updatedAt ? formatTime(updatedAt) : '—'}`}>
         {hosts.length === 0 ? <EmptyState title="No agents enrolled" description="Create an enrollment token and start a NetPulse agent to populate the fleet." /> : <div className="overflow-x-auto"><table className="w-full min-w-[560px] text-left text-xs"><thead className="border-b border-[var(--color-border)] text-[var(--color-text-muted)]"><tr><th className="px-3 py-3 font-medium">HOST</th><th className="px-3 py-3 font-medium">STATUS</th><th className="px-3 py-3 font-medium">SUBNET</th><th className="px-3 py-3 font-medium">LAST SEEN</th></tr></thead><tbody>{hosts.map(host => <tr key={host.host_id} className="border-b border-[var(--color-border)]/70 hover:bg-[var(--color-hover)]/50"><td className="px-3 py-3"><Link className="font-medium text-[var(--color-accent)] hover:underline" to={`/devices/${encodeURIComponent(host.host_id)}`}>{host.hostname}</Link><div className="mt-1 font-mono text-[10px] text-[var(--color-text-muted)]">{host.host_id}</div></td><td className="px-3 py-3"><StatusBadge status={host.status} /></td><td className="px-3 py-3 font-mono text-[var(--color-text-secondary)]">{host.subnet_id ?? 'Unassigned'}</td><td className="px-3 py-3 text-[var(--color-text-secondary)]">{formatTimestamp(host.last_seen)}</td></tr>)}</tbody></table></div>}
       </Panel>
       <Panel title="Recent alerts" subtitle={`${alerts.length} persisted alert records`}>

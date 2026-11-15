@@ -4,7 +4,7 @@ import { liveDataSource } from '../data/api/client';
 import type { DatabaseInfo, NotificationChannel, SecuritySettings, Settings } from '../data/types';
 import { EmptyState, ErrorState, LoadingState, PageHeader, Panel, formatTimestamp } from '../components/ui/PagePrimitives';
 import { useApplicationSettingsStore, useThemeStore } from '../app/store';
-import { configureDateDisplay } from '../data/format';
+import { configureDateDisplay, DEFAULT_DISPLAY_TIMEZONE } from '../data/format';
 
 // ── Tab definitions ────────────────────────────────────────────────────────────
 
@@ -311,7 +311,7 @@ export default function SettingsPage() {
       const general = saved.general ?? {};
       setAppName(String(general.app_name?.value ?? 'NetPulse'));
       configureDateDisplay(
-        String(general.timezone?.value ?? 'UTC'),
+        String(general.timezone?.value ?? DEFAULT_DISPLAY_TIMEZONE),
         String(general.date_format?.value ?? 'YYYY-MM-DD HH:mm:ss'),
       );
       const defaultTheme = general.default_theme?.value;
@@ -440,7 +440,7 @@ export default function SettingsPage() {
               <SettingRow label="Default appearance" settingKey="general.default_theme" value={getVal('general', 'default_theme')} type="select" options={['dark', 'light']} pending={saving} onChange={handleChange} />
               <SettingRow label="Timezone" settingKey="general.timezone" value={getVal('general', 'timezone')} pending={saving} onChange={handleChange} />
               <SettingRow label="Date format" settingKey="general.date_format" value={getVal('general', 'date_format')} type="select" options={['YYYY-MM-DD HH:mm:ss', 'MM/DD/YYYY HH:mm:ss', 'DD/MM/YYYY HH:mm:ss', 'locale']} pending={saving} onChange={handleChange} />
-              <p className="text-[10px] text-[var(--color-text-muted)]">Timezone accepts an IANA name such as America/Los_Angeles or UTC. A user's appearance selection overrides this default and persists in that browser.</p>
+              <p className="text-[10px] text-[var(--color-text-muted)]">Timezone accepts an IANA name; the default is Asia/Kolkata (IST). Timestamps remain stored as UTC instants and are converted for display.</p>
             </div>
           </Panel>
         </div>

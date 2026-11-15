@@ -18,6 +18,14 @@ import type {
   ProcessSnapshot,
   DiskPartition,
   LogEvent,
+  JEAExecuteRequest,
+  JEAExecuteResponse,
+  JEASessionCreateRequest,
+  JEASessionCreateResponse,
+  JEAExecuteInSessionRequest,
+  JEAExecuteInSessionResponse,
+  JEACloseSessionResponse,
+  JEAListSessionsResponse,
 } from '../types';
 
 export interface DataSource {
@@ -64,4 +72,11 @@ export interface DataSource {
 
   // Log events
   listLogEvents(hostId: string): Promise<LogEvent[]>;
+
+  // JEA remote execution
+  executeJEA(request: JEAExecuteRequest): Promise<JEAExecuteResponse>;
+  createJEASession(request: JEASessionCreateRequest): Promise<JEASessionCreateResponse>;
+  executeInJEASession(request: JEAExecuteInSessionRequest): Promise<JEAExecuteInSessionResponse>;
+  closeJEASession(sessionId: string): Promise<JEACloseSessionResponse>;
+  listJEASessions(hostId?: string): Promise<JEAListSessionsResponse>;
 }

@@ -7,7 +7,6 @@ collectors, buffer, and ingestor. All signal handling is local.
 import asyncio
 import logging
 import signal
-import sys
 from datetime import datetime, timezone
 
 from .credentials import CredentialStore
@@ -18,6 +17,7 @@ from .collectors.probes import ProbeCollector
 from .collectors.disk import DiskCollector
 from .collectors.processes import ProcessCollector
 from .collectors.windows_events import WindowsEventCollector
+from . import config
 
 
 class AgentState:
@@ -38,7 +38,7 @@ class AgentState:
         self.queue_depth = 0
         self.total_collections = 0
         self.failed_collectors = set()
-        self.agent_id = "pc-dev-01"
+        self.agent_id = "agent-local-01"
 
     def mark_running(self) -> None:
         self.state = self.STATE_RUNNING
@@ -92,6 +92,7 @@ class Agent:
 
         self._stopped = False
         self._loop = None
+        self._shutdown_event = None
 
     def setup_logging(self) -> None:
         level = getattr(logging, self.config.LOG_LEVEL, logging.INFO)
@@ -100,24 +101,108 @@ class Agent:
             format="%(asctime)s [%(levelname)-8s] %(name)s - %(message)s",
             datefmt="%H:%M:%S",
         )
+
+    def _get_jea_heartbeat_state(self) -> dict:
+        """Return JEA remote-administration state for the heartbeat.
+
+        Reads the local consent marker file written by the consent app and
+        maps it to a remote_endpoint_config-compatible state dict.  On
+        non-Windows platforms, or when no consent has been recorded, returns
+        monitoring_only.
+        """
+        if not getattr(self.config, "IS_WINDOWS", False):
+            return {
+                "management_state": "monitoring_only",
+                "remote_management_enabled": False,
+                "execution_identity": "unknown",
+                "elevation_state": "none",
+                "service_name": None,
+                "service_account": None,
+                "configured_by": "netpulse_agent",
+            }
+
+        try:
+            from .jea_consent import consent_already_recorded
+        except ImportError:
+            return {
+                "management_state": "remote_management_unavailable",
+                "remote_management_enabled": False,
+                "execution_identity": "unknown",
+                "elevation_state": "none",
+                "service_name": None,
+                "service_account": None,
+                "configured_by": "netpulse_agent",
+            }
+
+        choice = consent_already_recorded()
+        if choice == "enabled":
+            return {
+                "management_state": "remote_management_enabled",
+                "remote_management_enabled": True,
+                "execution_identity": "LocalSystem",
+                "elevation_state": "elevated",
+                "service_name": "WinRM",
+                "service_account": "LocalSystem",
+                "configured_by": "netpulse_consent_app",
+            }
+        if choice == "declined":
+            return {
+                "management_state": "monitoring_only",
+                "remote_management_enabled": False,
+                "execution_identity": "unknown",
+                "elevation_state": "none",
+                "service_name": None,
+                "service_account": None,
+                "configured_by": "netpulse_consent_app",
+            }
+        if choice == "failed":
+            return {
+                "management_state": "remote_management_unavailable",
+                "remote_management_enabled": False,
+                "execution_identity": "unknown",
+                "elevation_state": "none",
+                "service_name": None,
+                "service_account": None,
+                "configured_by": "netpulse_consent_app",
+            }
+        # No consent recorded yet — monitoring only until the admin chooses.
+        return {
+            "management_state": "monitoring_only",
+            "remote_management_enabled": False,
+            "execution_identity": "unknown",
+            "elevation_state": "none",
+            "service_name": None,
+            "service_account": None,
+            "configured_by": "netpulse_agent",
+        }
     def run(self) -> None:
         self.setup_logging()
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
         try:
             self._loop.run_until_complete(self.start())
-            self._loop.run_forever()
-        except (KeyboardInterrupt, SystemExit):
+            self._loop.run_until_complete(self._shutdown_event.wait())
+        except KeyboardInterrupt:
             pass
         finally:
-            self._loop.run_until_complete(self.stop())
-            self._loop.close()
-            logging.info("Agent process exiting.")
-            sys.exit(0)
+            try:
+                self._loop.run_until_complete(self.stop())
+            finally:
+                self._loop.run_until_complete(self._loop.shutdown_asyncgens())
+                self._loop.run_until_complete(self._loop.shutdown_default_executor())
+                self._loop.close()
+                asyncio.set_event_loop(None)
+                logging.info("Agent process exiting.")
 
     def _handle_signal(self, signum, frame):
-        self.logger.info("Received signal %s, initiating shutdown...", signum)
+        if self._loop is not None and self._shutdown_event is not None:
+            self._loop.call_soon_threadsafe(self._request_shutdown)
+
+    def _request_shutdown(self) -> None:
+        self.logger.info("Received shutdown signal, initiating cleanup...")
         self.state.mark_stopping()
+        if self._shutdown_event is not None:
+            self._shutdown_event.set()
 
     async def start(self) -> None:
         if self.config.ENROLLMENT_MODE != "none" and not self.config.AGENT_CREDENTIAL:
@@ -125,6 +210,7 @@ class Agent:
                 "Agent credential is missing. Enroll the agent or set NETPULSE_AGENT_CREDENTIAL."
             )
         self._stopped = False
+        self._shutdown_event = asyncio.Event()
         self.state.mark_running()
         self.logger.info(
             "Agent %s starting (version %s, heartbeat %ds, server %s)",
@@ -135,13 +221,16 @@ class Agent:
         )
 
         loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        shutdown_signals = [signal.SIGTERM, signal.SIGINT]
+        if hasattr(signal, "SIGBREAK"):
+            shutdown_signals.append(signal.SIGBREAK)
+        for sig in shutdown_signals:
             try:
-                loop.add_signal_handler(sig, loop.stop)
+                loop.add_signal_handler(sig, self._request_shutdown)
             except (NotImplementedError, RuntimeError, ValueError):
                 # Windows ProactorEventLoop does not implement add_signal_handler.
                 try:
-                    signal.signal(sig, lambda _signum, _frame: loop.call_soon_threadsafe(loop.stop))
+                    signal.signal(sig, self._handle_signal)
                 except (OSError, ValueError):
                     pass
 
@@ -209,13 +298,14 @@ class Agent:
         await self.ingestor.start()
         self.buffer.start_consumer(self.ingestor.publish)
 
+        # Keep liveness independent of potentially slow platform inventory
+        # and checkpoint collection.
+        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+
         # Load persisted Windows Event collector checkpoints from the backend so
         # that after an agent restart we resume from the last known position rather
         # than re-scanning the full 24-hour lookback window.
         await self._load_win_event_checkpoints()
-
-        # Start the periodic heartbeat task independently of metrics collection.
-        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
         self.state.mark_running()
         self.logger.info("Agent %s is running. Press Ctrl+C to stop.", self.config.AGENT_ID)
@@ -231,19 +321,24 @@ class Agent:
             await self.buffer.put_batch(clean)
 
     async def collect_cpu(self) -> None:
-        await self._enqueue_metrics(self._collectors["cpu"].collect())
+        points = await asyncio.to_thread(self._collectors["cpu"].collect)
+        await self._enqueue_metrics(points)
 
     async def collect_memory(self) -> None:
-        await self._enqueue_metrics(self._collectors["memory"].collect())
+        points = await asyncio.to_thread(self._collectors["memory"].collect)
+        await self._enqueue_metrics(points)
 
     async def collect_network(self) -> None:
-        await self._enqueue_metrics(self._collectors["network"].collect())
+        points = await asyncio.to_thread(self._collectors["network"].collect)
+        await self._enqueue_metrics(points)
 
     async def collect_probes(self) -> None:
-        await self._enqueue_metrics(self._collectors["probes"].collect())
+        points = await asyncio.to_thread(self._collectors["probes"].collect)
+        await self._enqueue_metrics(points)
 
     async def collect_disk(self) -> None:
-        await self._enqueue_metrics(self._collectors["disk"].collect())
+        points = await asyncio.to_thread(self._collectors["disk"].collect)
+        await self._enqueue_metrics(points)
 
     async def collect_processes(self) -> None:
         """Publish process snapshots to /api/v2/processes (not the metric path).
@@ -252,7 +347,7 @@ class Agent:
         Raises on the first upload rejection so the scheduler can track upload
         failures independently of collector failures.
         """
-        snapshots = self._collectors["processes"].collect()
+        snapshots = await asyncio.to_thread(self._collectors["processes"].collect)
         count = len(snapshots)
         self.logger.debug("collect_processes collected=%d", count)
         failures = 0
@@ -275,7 +370,7 @@ class Agent:
 
         Logs upload success and failure separately from collection success.
         """
-        records = self._collectors["network"].collect_interfaces()
+        records = await asyncio.to_thread(self._collectors["network"].collect_interfaces)
         count = len(records)
         self.logger.debug("collect_interfaces collected=%d", count)
         failures = 0
@@ -298,7 +393,7 @@ class Agent:
 
         Logs upload success and failure separately from collection success.
         """
-        records = self._collectors["disk"].collect_partitions()
+        records = await asyncio.to_thread(self._collectors["disk"].collect_partitions)
         count = len(records)
         self.logger.debug("collect_partitions collected=%d", count)
         failures = 0
@@ -402,9 +497,13 @@ class Agent:
             return
 
         try:
-            system_result = collector.collect_system_events()
-            app_result = collector.collect_application_events()
-            disk_result = collector.collect_physical_disk_health()
+            system_result, app_result, disk_result = await asyncio.to_thread(
+                lambda: (
+                    collector.collect_system_events(),
+                    collector.collect_application_events(),
+                    collector.collect_physical_disk_health(),
+                )
+            )
 
             all_events = system_result.get("events", []) + app_result.get("events", [])
 
@@ -602,7 +701,12 @@ class Agent:
                     f"{self.config.SERVER_URL.rstrip('/')}"
                     f"/api/v2/heartbeat/{self.config.AGENT_ID}"
                 )
-                async with self._http_session.post(url, json={}, headers=headers) as resp:
+                # Include JEA remote-administration state in the heartbeat so
+                # the dashboard can display genuine provisioning state.
+                jea_state = self._get_jea_heartbeat_state()
+                async with self._http_session.post(
+                    url, json={"jea_state": jea_state}, headers=headers
+                ) as resp:
                     if resp.status == 200:
                         data = await resp.json()
                         consecutive_failures = 0
