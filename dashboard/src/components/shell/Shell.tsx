@@ -4,10 +4,11 @@ import {
   Monitor, Network, Settings, Wifi, Wrench, Layers,
 } from 'lucide-react';
 import { NavLink, Outlet } from 'react-router-dom';
-import { useThemeStore } from '../../app/store';
+import { useApplicationSettingsStore, useThemeStore } from '../../app/store';
 import { TopBar } from './TopBar';
 import { liveDataSource } from '../../data/api/client';
 import { LogOut } from 'lucide-react';
+import { configureDateDisplay } from '../../data/format';
 
 const NAV_ITEMS = [
   { to: '/', icon: LayoutDashboard, label: 'Overview', end: true },
@@ -49,9 +50,35 @@ function useActiveAlertCount(): number {
 }
 
 export function Shell() {
-  const { theme, toggleTheme } = useThemeStore();
+  const { theme, toggleTheme, setTheme } = useThemeStore();
+  const appName = useApplicationSettingsStore(state => state.appName);
+  const setAppName = useApplicationSettingsStore(state => state.setAppName);
   const [collapsed, setCollapsed] = useState(false);
   const activeAlerts = useActiveAlertCount();
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  useEffect(() => {
+    let active = true;
+    liveDataSource.getSettings()
+      .then(settings => {
+        if (!active) return;
+        const general = settings.general ?? {};
+        const appName = String(general.app_name?.value ?? 'NetPulse');
+        const timezone = String(general.timezone?.value ?? 'UTC');
+        const dateFormat = String(general.date_format?.value ?? 'YYYY-MM-DD HH:mm:ss');
+        const defaultTheme = general.default_theme?.value;
+        setAppName(appName);
+        configureDateDisplay(timezone, dateFormat);
+        if (!useThemeStore.getState().userPreference && (defaultTheme === 'dark' || defaultTheme === 'light')) {
+          setTheme(defaultTheme);
+        }
+      })
+      .catch(cause => console.error('Failed to load application display settings', cause));
+    return () => { active = false; };
+  }, [setAppName, setTheme]);
 
   return (
     <div className="app-shell flex h-screen min-h-0 overflow-hidden bg-[var(--color-bg)] text-[var(--color-text)]">
@@ -59,7 +86,7 @@ export function Shell() {
         <div className="flex h-14 items-center justify-between border-b border-[var(--color-border)] px-3">
           <div className="flex min-w-0 items-center gap-2">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--color-accent-bg)] text-[var(--color-accent)]"><Wifi className="h-4 w-4" /></div>
-            {!collapsed && <div className="min-w-0"><div className="text-sm font-semibold tracking-tight">NetPulse</div><div className="text-[10px] text-[var(--color-text-muted)]">Infrastructure observability</div></div>}
+            {!collapsed && <div className="min-w-0"><div className="text-sm font-semibold tracking-tight">{appName}</div><div className="text-[10px] text-[var(--color-text-muted)]">Infrastructure observability</div></div>}
           </div>
           <button onClick={() => setCollapsed(value => !value)} aria-label={collapsed ? 'Expand navigation' : 'Collapse navigation'} className="rounded-md p-1.5 text-[var(--color-text-muted)] hover:bg-[var(--color-hover)] hover:text-[var(--color-text)]">
             {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}

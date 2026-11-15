@@ -16,6 +16,7 @@ METRIC_MEM_USED_PCT = "mem.used_pct"
 METRIC_DISK_USED_PCT = "disk.used_pct"
 METRIC_NET_RX = "net.rx"
 METRIC_NET_TX = "net.tx"
+METRIC_NET_INTERFACE_UP = "net.interface_up"
 METRIC_PROBE_LATENCY = "probe.latency"
 METRIC_PROBE_LOSS = "probe.loss"
 METRIC_PROBE_JITTER = "probe.jitter"
@@ -38,6 +39,7 @@ VALID_METRIC_IDS = {
     METRIC_DISK_USED_PCT: "percent",
     METRIC_NET_RX: "bytes_per_second",
     METRIC_NET_TX: "bytes_per_second",
+    METRIC_NET_INTERFACE_UP: "boolean",
     METRIC_PROBE_LATENCY: "milliseconds",
     METRIC_PROBE_LOSS: "percent",
     METRIC_PROBE_JITTER: "milliseconds",
@@ -58,7 +60,7 @@ DASHBOARD_METRIC_IDS = {
     "cpu.total", "mem.used_pct", "disk.used_pct", "net.rx", "net.tx",
     "probe.latency", "probe.loss", "probe.jitter", "mem.total",
     "mem.swap.used", "disk.bytes", "disk.io_read", "disk.io_write",
-    "probe.gateway", "probe.dns", "internet.check",
+    "net.interface_up", "probe.gateway", "probe.dns", "internet.check",
 }
 COUNTER_METRIC_IDS = {"disk.io_read", "disk.io_write"}
 MetricType = Literal["gauge", "counter", "informational"]
@@ -118,12 +120,21 @@ METRIC_REGISTRY: dict[str, MetricRegistryEntry] = {
         emitted_by_agent=True,
         available_to_dashboard=True,
     ),
+    METRIC_NET_INTERFACE_UP: MetricRegistryEntry(
+        display_name="Network Interface Status",
+        unit="boolean",
+        metric_type="informational",
+        aggregations=["avg"],
+        allowed_dimensions=["interface"],
+        emitted_by_agent=True,
+        available_to_dashboard=True,
+    ),
     METRIC_PROBE_LATENCY: MetricRegistryEntry(
         display_name="Probe Latency",
         unit="milliseconds",
         metric_type="gauge",
         aggregations=["avg", "max", "p95"],
-        allowed_dimensions=["target"],
+        allowed_dimensions=["target", "interface", "interface_ip"],
         emitted_by_agent=True,
         available_to_dashboard=True,
     ),
@@ -132,7 +143,7 @@ METRIC_REGISTRY: dict[str, MetricRegistryEntry] = {
         unit="percent",
         metric_type="gauge",
         aggregations=["avg", "max"],
-        allowed_dimensions=["target"],
+        allowed_dimensions=["target", "interface", "interface_ip"],
         emitted_by_agent=True,
         available_to_dashboard=True,
     ),
@@ -141,8 +152,8 @@ METRIC_REGISTRY: dict[str, MetricRegistryEntry] = {
         unit="milliseconds",
         metric_type="gauge",
         aggregations=["avg", "max", "p95"],
-        allowed_dimensions=["target"],
-        emitted_by_agent=False,
+        allowed_dimensions=["target", "interface", "interface_ip"],
+        emitted_by_agent=True,
         available_to_dashboard=True,
     ),
     METRIC_MEM_TOTAL: MetricRegistryEntry(
@@ -195,7 +206,7 @@ METRIC_REGISTRY: dict[str, MetricRegistryEntry] = {
         unit="boolean",
         metric_type="informational",
         aggregations=["avg"],
-        allowed_dimensions=["target"],
+        allowed_dimensions=["target", "interface", "interface_ip"],
         emitted_by_agent=True,
         available_to_dashboard=True,
     ),
@@ -245,6 +256,7 @@ VALID_METRIC_IDS = {
     METRIC_DISK_USED_PCT: "percent",
     METRIC_NET_RX: "bytes_per_second",
     METRIC_NET_TX: "bytes_per_second",
+    METRIC_NET_INTERFACE_UP: "boolean",
     METRIC_PROBE_LATENCY: "milliseconds",
     METRIC_PROBE_LOSS: "percent",
     METRIC_PROBE_JITTER: "milliseconds",
@@ -336,7 +348,7 @@ class SubnetCreate(BaseModel):
 class MetricPoint(BaseModel):
     model_config = ConfigDict(extra="forbid")
     host_id: str = Field(..., min_length=1, max_length=128)
-    metric_id: str = Field(..., description="One of: cpu.total, mem.used_pct, disk.used_pct, net.rx, net.tx, probe.latency, probe.loss, probe.jitter, mem.total, mem.swap.used, disk.bytes, disk.io_read, disk.io_write, probe.gateway, probe.dns, internet.check, cpu.core, network.ip")
+    metric_id: str = Field(..., description="One of: cpu.total, mem.used_pct, disk.used_pct, net.rx, net.tx, net.interface_up, probe.latency, probe.loss, probe.jitter, mem.total, mem.swap.used, disk.bytes, disk.io_read, disk.io_write, probe.gateway, probe.dns, internet.check, cpu.core, network.ip")
     value: float = Field(..., description="Measured value")
     unit: str = Field(..., description="Unit of measurement (percent, milliseconds, bytes_per_second)")
     dimensions: dict = Field(default_factory=dict, description="Metric dimensions (e.g. interface, core, mountpoint)")

@@ -252,7 +252,7 @@ class TestPostJsonTokenAttachment:
     """_post_json must attach x-agent-token for every inventory path."""
 
     def _run(self, coro):
-        return asyncio.get_event_loop().run_until_complete(coro)
+        return asyncio.run(coro)
 
     def test_interface_upload_carries_token(self, tmp_path):
         agent = _make_agent_with_mock_session(FAKE_CREDENTIAL, tmp_path, status=201)
@@ -334,7 +334,7 @@ class TestPostJsonTokenAttachment:
                 "host_id": FAKE_AGENT_ID,
             }
         ]
-        asyncio.get_event_loop().run_until_complete(ingestor.publish(batch))
+        asyncio.run(ingestor.publish(batch))
         token = _captured_header(ingestor.session)
         assert token == FAKE_CREDENTIAL
 
@@ -382,7 +382,7 @@ class TestEnrollmentModeNone:
 
         from agent_v2.main import _prepare_credentials
 
-        asyncio.get_event_loop().run_until_complete(_prepare_credentials())
+        asyncio.run(_prepare_credentials())
 
         assert cfg_module.AGENT_CREDENTIAL == FAKE_CREDENTIAL
 
@@ -406,7 +406,7 @@ class TestEnrollmentModeNone:
         from agent_v2.main import _prepare_credentials
 
         with caplog.at_level(logging.WARNING):
-            asyncio.get_event_loop().run_until_complete(_prepare_credentials())
+            asyncio.run(_prepare_credentials())
 
         assert cfg_module.AGENT_CREDENTIAL == ""
         assert any("401" in r.message or "credential" in r.message.lower() for r in caplog.records)
@@ -427,7 +427,7 @@ class TestAuthFailureHandling:
             status=401,
             session_body='{"detail":"agent authentication required"}',
         )
-        result = asyncio.get_event_loop().run_until_complete(
+        result = asyncio.run(
             agent._post_json("/api/v2/interface", {"host_id": FAKE_AGENT_ID}, max_attempts=3)
         )
         assert result is False
@@ -441,7 +441,7 @@ class TestAuthFailureHandling:
             status=401,
             session_body='{"detail":"agent authentication required"}',
         )
-        asyncio.get_event_loop().run_until_complete(
+        asyncio.run(
             agent._post_json("/api/v2/interface", {"host_id": FAKE_AGENT_ID})
         )
         # An error-level log must have been emitted containing the word "auth".

@@ -32,6 +32,10 @@ const MOCK_SUBNETS = [
         name: 'Lab Subnet',
         cidr: '10.242.156.0/24',
         description: 'Primary lab network segment',
+        discovery_source: 'manual',
+        gateway: null,
+        discovered_at: null,
+        last_discovered_at: null,
         created_at: now - 86400000,
         updated_at: now - 86400000,
     },
@@ -76,6 +80,10 @@ export class MockDataSource {
         const newSubnet = {
             ...subnet,
             description: subnet.description ?? null,
+            discovery_source: 'manual',
+            gateway: null,
+            discovered_at: null,
+            last_discovered_at: null,
             created_at: now,
             updated_at: now,
         };

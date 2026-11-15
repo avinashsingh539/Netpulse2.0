@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect } from 'vitest';
 import {
   fmtPercent,
   fmtBytes,
@@ -7,6 +7,7 @@ import {
   fmtDuration,
   fmtClock,
   formatTimestamp,
+  configureDateDisplay,
   EM_DASH,
 } from './format';
 
@@ -92,6 +93,8 @@ describe('fmtClock', () => {
 });
 
 describe('formatTimestamp', () => {
+  afterEach(() => configureDateDisplay('UTC', 'locale'));
+
   it('should format a timestamp to date string', () => {
     const date = new Date('2024-01-15T10:30:00Z');
     const result = formatTimestamp(date.getTime());
@@ -104,6 +107,11 @@ describe('formatTimestamp', () => {
   it('should handle null/undefined', () => {
     expect(formatTimestamp(null)).toBe(EM_DASH);
     expect(formatTimestamp(undefined)).toBe(EM_DASH);
+  });
+
+  it('uses the configured timezone and date format', () => {
+    configureDateDisplay('America/Los_Angeles', 'YYYY-MM-DD HH:mm:ss');
+    expect(formatTimestamp(Date.parse('2024-01-01T00:00:00Z'))).toBe('2023-12-31 16:00:00');
   });
 });
 

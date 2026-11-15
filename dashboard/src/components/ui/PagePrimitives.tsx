@@ -1,5 +1,8 @@
 import type { ReactNode } from 'react';
 import { AlertCircle, LoaderCircle, RefreshCw } from 'lucide-react';
+import { formatTimestamp } from '../../data/format';
+
+export { formatTimestamp };
 
 export function PageHeader({ title, description, action }: { title: string; description?: string; action?: ReactNode }) {
   return (
@@ -12,7 +15,6 @@ export function PageHeader({ title, description, action }: { title: string; desc
     </div>
   );
 }
-
 export function Panel({ title, subtitle, children, className = '' }: { title?: string; subtitle?: string; children: ReactNode; className?: string }) {
   return (
     <section className={`panel min-w-0 ${className}`}>
@@ -46,8 +48,4 @@ export function StatusBadge({ status }: { status: string }) {
         ? 'critical'
         : 'info';
   return <span className="status-pill" style={{ backgroundColor: `var(--color-${tone}-bg)`, color: `var(--color-${tone})` }}>{status}</span>;
-}
-
-export function formatTimestamp(value: number | null | undefined) {
-  return value ? new Date(value).toLocaleString() : '—';
 }

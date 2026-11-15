@@ -1,0 +1,16 @@
+export declare const EM_DASH = "\u2014";
+export declare function configureDateDisplay(timezone: string, dateFormat: string): void;
+export declare function formatTimestamp(ms: number | null | undefined): string;
+export declare function formatTime(ms: number | null | undefined): string;
+export declare function formatRelativeTime(ms: number): string;
+export declare function fmtClock(ms: number | null | undefined): string;
+export declare function fmtRelative(ms: number | null | undefined): string;
+export declare function fmtPercent(value: number | null | undefined): string;
+export declare function fmtBytes(bytes: number | null | undefined): string;
+export declare function fmtRate(bps: number | null | undefined): string;
+export declare function fmtMs(ms: number | null | undefined): string;
+export declare function fmtDuration(ms: number | null | undefined): string;
+export declare function formatNumber(value: number, decimals?: number): string;
+export declare function formatPercentage(value: number): string;
+export declare function formatDuration(ms: number): string;
+export declare function truncate(str: string, maxLength: number): string;

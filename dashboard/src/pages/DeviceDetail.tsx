@@ -12,11 +12,16 @@ import { ChartErrorBoundary } from '../components/ui/ChartErrorBoundary';
 const METRICS = [
   { id: 'cpu.total', label: 'CPU utilization', unit: '%', color: '#5B8DEF' },
   { id: 'mem.used_pct', label: 'Memory utilization', unit: '%', color: '#A78BFA' },
-  { id: 'disk.used_pct', label: 'Disk utilization', unit: '%', color: '#F5A524' },
+  // disk.used_pct is rendered per-partition (not in this list); see DISK_CHART_ID
   { id: 'net.rx', label: 'Network receive', unit: 'B/s', color: '#38BDF8' },
   { id: 'net.tx', label: 'Network transmit', unit: 'B/s', color: '#2DD4BF' },
   { id: 'probe.latency', label: 'Probe latency', unit: 'ms', color: '#EC4899' },
 ];
+
+// Disk utilization is fetched separately and graphed with per-partition series
+const DISK_METRIC_ID = 'disk.used_pct';
+// Palette for per-partition disk series (up to 8 partitions)
+const DISK_COLORS = ['#F5A524', '#38BDF8', '#2FBF71', '#EC4899', '#A78BFA', '#F0524F', '#2DD4BF', '#E8BE5A'];
 
 // ── Time-range presets ─────────────────────────────────────────────────────
 interface RangePreset {
@@ -94,6 +99,7 @@ export default function DeviceDetail() {
   const { agentId = '' } = useParams();
   const [host, setHost] = useState<Host | null>(null);
   const [metrics, setMetrics] = useState<Record<string, MetricPointResponse[]>>({});
+  const [diskPoints, setDiskPoints] = useState<MetricPointResponse[]>([]);
   const [processes, setProcesses] = useState<ProcessSnapshot[]>([]);
   const [coreMetrics, setCoreMetrics] = useState<MetricPointResponse[]>([]);
   const [interfaces, setInterfaces] = useState<Record<string, unknown>[]>([]);
@@ -134,7 +140,7 @@ export default function DeviceDetail() {
     const fetchFromNormal = Date.now() - selectedPreset.durationMs;
 
     try {
-      const [nextHost, nextMetrics, nextCores, nextProcesses, nextInterfaces, nextPartitions] = await Promise.all([
+      const [nextHost, nextMetrics, nextDiskPoints, nextCores, nextProcesses, nextInterfaces, nextPartitions] = await Promise.all([
         liveDataSource.getHost(agentId),
         Promise.all(METRICS.map(async metric => {
           const response = await liveDataSource.getHostMetrics(
@@ -146,6 +152,14 @@ export default function DeviceDetail() {
           );
           return [metric.id, response.points] as const;
         })),
+        // Disk: fetch separately to build per-partition series
+        liveDataSource.getHostMetrics(
+          agentId,
+          DISK_METRIC_ID,
+          selectedPreset.limit,
+          fetchFrom ?? fetchFromNormal,
+          fetchTo,
+        ).then(r => r.points),
         liveDataSource.getHostMetrics(
           agentId,
           'cpu.core',
@@ -162,6 +176,7 @@ export default function DeviceDetail() {
       ]);
       setHost(nextHost);
       setMetrics(Object.fromEntries(nextMetrics));
+      setDiskPoints(nextDiskPoints);
       setCoreMetrics(nextCores);
       setProcesses(nextProcesses);
       setInterfaces(nextInterfaces);
@@ -197,6 +212,30 @@ export default function DeviceDetail() {
     ? aggregatePoints(metricPoints(metricId))
     : metricPoints(metricId).map(point => ({ timestamp: point.timestamp, value: point.value })),
   [aggregatePoints, metricPoints]);
+
+  // Never combine unidentified samples: without a mountpoint their partition is unknown.
+  const { diskSeriesPerPartition, diskSamplesMissingMountpoint } = useMemo(() => {
+    const byMount = new Map<string, MetricPointResponse[]>();
+    let missingMountpointCount = 0;
+    for (const pt of diskPoints) {
+      const mount = pt.dimensions?.mountpoint?.trim();
+      if (!mount) {
+        missingMountpointCount += 1;
+        continue;
+      }
+      const existing = byMount.get(mount) ?? [];
+      existing.push(pt);
+      byMount.set(mount, existing);
+    }
+    return {
+      diskSeriesPerPartition: [...byMount.entries()].map(([mount, pts], idx) => ({
+        name: mount,
+        color: DISK_COLORS[idx % DISK_COLORS.length],
+        data: pts.map(p => ({ timestamp: p.timestamp, value: p.value })).sort((a, b) => a.timestamp - b.timestamp),
+      })),
+      diskSamplesMissingMountpoint: missingMountpointCount,
+    };
+  }, [diskPoints]);
 
   // latestValue is derived from ALL available points (not chart-range filtered)
   // so the KPI card stays meaningful even when the range has no points.
@@ -341,6 +380,33 @@ export default function DeviceDetail() {
           </ChartErrorBoundary>
         </Panel>
       ))}
+
+      {/* Disk utilization — separate series per partition to avoid mixing C: and D: */}
+      <Panel
+        title="Disk utilization"
+        subtitle={diskSeriesPerPartition.length > 0
+          ? `${diskSeriesPerPartition.length} partition(s): ${diskSeriesPerPartition.map(s => s.name).join(', ')}`
+          : 'Per-partition utilization (%)'}
+      >
+        <ChartErrorBoundary chartName="Disk utilization">
+          {diskSeriesPerPartition.length === 0 ? (
+            <EmptyState title="No disk samples" description="Disk utilization data will appear once the agent submits samples with mountpoint dimensions." />
+          ) : (
+            <TimeSeriesPanel
+              series={diskSeriesPerPartition}
+              range={chartRange}
+              height={190}
+              showLegend
+              emptyMessage={anyHistoricalPoints ? 'No disk samples in this time range' : 'No disk samples yet'}
+            />
+          )}
+        </ChartErrorBoundary>
+        {diskSamplesMissingMountpoint > 0 && (
+          <p className="mt-2 text-[10px] text-[var(--color-warning)]" role="status">
+            Omitted {diskSamplesMissingMountpoint} disk sample(s) without a mountpoint; they are not merged with another partition.
+          </p>
+        )}
+      </Panel>
     </div>
 
     {/* CPU per-core heatmap */}
@@ -350,7 +416,7 @@ export default function DeviceDetail() {
     <div className="mb-4"><Panel title="Disk partitions" subtitle="Latest volume capacity and usage inventory">{partitions.length === 0 ? <EmptyState title="No disk inventory reported" description="Disk partition inventory is refreshed independently of the time-series metrics." /> : <div className="overflow-x-auto"><table className="w-full min-w-[560px] text-left text-xs"><thead className="border-b border-[var(--color-border)] text-[var(--color-text-muted)]"><tr><th className="px-2 py-2">MOUNT</th><th className="px-2 py-2">DEVICE</th><th className="px-2 py-2 text-right">USED</th><th className="px-2 py-2 text-right">FREE</th><th className="px-2 py-2 text-right">USED %</th></tr></thead><tbody>{partitions.map(partition => <tr key={`${partition.device}-${partition.mountpoint}`} className="border-b border-[var(--color-border)]/70"><td className="px-2 py-2 font-mono">{partition.mountpoint}</td><td className="px-2 py-2">{partition.device}</td><td className="px-2 py-2 text-right">{(partition.used_bytes / 1073741824).toFixed(2)} GB</td><td className="px-2 py-2 text-right">{(partition.free_bytes / 1073741824).toFixed(2)} GB</td><td className="px-2 py-2 text-right font-mono">{partition.used_pct.toFixed(1)}%</td></tr>)}</tbody></table></div>}</Panel></div>
 
     {/* Processes and interfaces */}
-    <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.4fr_1fr]"><Panel title="Top processes" subtitle="Normalised CPU (host %) · excludes System Idle Process"><div className="overflow-x-auto">{processes.length === 0 ? <EmptyState title="No process snapshot yet" description="Process data is collected on the configured process interval." /> : <table className="w-full min-w-[500px] text-left text-xs"><thead className="border-b border-[var(--color-border)] text-[var(--color-text-muted)]"><tr><th className="px-2 py-2">PID</th><th className="px-2 py-2">PROCESS</th><th className="px-2 py-2 text-right">CPU %</th><th className="px-2 py-2 text-right">MEMORY</th><th className="px-2 py-2 text-right">THREADS</th></tr></thead><tbody>{processes.filter(proc => proc.pid !== 0).map(proc => { const isSystem = proc.pid === 4; return <tr key={`${proc.pid}-${proc.start_time ?? 'na'}`} className={`border-b border-[var(--color-border)]/70${isSystem ? ' opacity-70' : ''}`}><td className="px-2 py-2 font-mono">{proc.pid}</td><td className="px-2 py-2">{proc.name}{isSystem && <span className="ml-1 rounded px-1 py-0.5 text-[9px] bg-slate-700 text-slate-300">kernel</span>}</td><td className="px-2 py-2 text-right font-mono">{proc.cpu_pct != null ? `${proc.cpu_pct.toFixed(1)}%` : '—'}</td><td className="px-2 py-2 text-right font-mono">{proc.mem_bytes == null ? '—' : proc.mem_bytes >= 1073741824 ? `${(proc.mem_bytes / 1073741824).toFixed(2)} GB` : `${(proc.mem_bytes / 1048576).toFixed(1)} MB`}</td><td className="px-2 py-2 text-right font-mono">{proc.threads ?? '—'}</td></tr>; })}</tbody></table>}</div></Panel>
+    <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.4fr_1fr]"><Panel title="Top processes" subtitle="CPU is normalized to host capacity: aggregate core usage ÷ logical CPU count (0–100%); excludes System Idle Process"><div className="overflow-x-auto">{processes.length === 0 ? <EmptyState title="No process snapshot yet" description="Process data is collected on the configured process interval." /> : <table className="w-full min-w-[500px] text-left text-xs"><thead className="border-b border-[var(--color-border)] text-[var(--color-text-muted)]"><tr><th className="px-2 py-2">PID</th><th className="px-2 py-2">PROCESS</th><th className="px-2 py-2 text-right">CPU %</th><th className="px-2 py-2 text-right">MEMORY</th><th className="px-2 py-2 text-right">THREADS</th></tr></thead><tbody>{processes.filter(proc => proc.pid !== 0).map(proc => { const isSystem = proc.pid === 4; return <tr key={`${proc.pid}-${proc.start_time ?? 'na'}`} className={`border-b border-[var(--color-border)]/70${isSystem ? ' opacity-70' : ''}`}><td className="px-2 py-2 font-mono">{proc.pid}</td><td className="px-2 py-2">{proc.name}{isSystem && <span className="ml-1 rounded px-1 py-0.5 text-[9px] bg-slate-700 text-slate-300">kernel</span>}</td><td className="px-2 py-2 text-right font-mono">{proc.cpu_pct != null ? `${proc.cpu_pct.toFixed(1)}%` : '—'}</td><td className="px-2 py-2 text-right font-mono">{proc.mem_bytes == null ? '—' : proc.mem_bytes >= 1073741824 ? `${(proc.mem_bytes / 1073741824).toFixed(2)} GB` : `${(proc.mem_bytes / 1048576).toFixed(1)} MB`}</td><td className="px-2 py-2 text-right font-mono">{proc.threads ?? '—'}</td></tr>; })}</tbody></table>}</div></Panel>
       <Panel title="Network interfaces" subtitle="Latest inventory reported by this host">{interfaces.length === 0 ? <EmptyState title="No interfaces reported" /> : <div className="space-y-2">{interfaces.map((iface, index) => <div key={`${String(iface.interface_name)}-${index}`} className="rounded-md border border-[var(--color-border)] p-3"><div className="flex items-center justify-between gap-2"><span className="text-xs font-medium">{String(iface.interface_name ?? 'Unknown interface')}</span><span className="text-[10px] text-[var(--color-text-muted)]">{String(iface.interface_type ?? 'unknown')}</span></div><p className="mt-1 font-mono text-[10px] text-[var(--color-text-secondary)]">{Array.isArray(iface.ip_addresses) ? iface.ip_addresses.join(', ') : 'No IP address'}</p></div>)}</div>}</Panel></div>
   </div>;
 }

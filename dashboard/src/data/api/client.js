@@ -101,6 +101,10 @@ export class LiveDataSource {
         const res = await this.client.get(`/api/v2/subnets/${id}`);
         return res.data;
     }
+    async listSubnetInterfaces() {
+        const res = await this.client.get('/api/v2/subnet-interfaces');
+        return res.data;
+    }
     async createSubnet(subnet) {
         const res = await this.client.post('/api/v2/subnets', subnet);
         return res.data;
@@ -130,6 +134,10 @@ export class LiveDataSource {
                 ...(toTs !== undefined ? { to: toTs } : {}),
             },
         });
+        return res.data;
+    }
+    async getNetworkHealth(filters) {
+        const res = await this.client.get('/api/v2/network-health', { params: filters });
         return res.data;
     }
     async ingestMetrics(hostId, points) {
@@ -188,6 +196,96 @@ export class LiveDataSource {
     }
     async listDiagnostics(hostId) {
         const res = await this.client.get(`/api/v2/hosts/${hostId}/diagnostics`);
+        return res.data;
+    }
+    // Phase 2: Diagnostic runs
+    async createDiagnosticRun(hostId, category, operator) {
+        const res = await this.client.post('/api/v2/diagnostic-runs', {
+            host_id: hostId,
+            category,
+            ...(operator ? { operator } : {}),
+        });
+        return res.data;
+    }
+    async listDiagnosticRuns(hostId, limit = 20) {
+        const res = await this.client.get('/api/v2/diagnostic-runs', {
+            params: { host_id: hostId, limit },
+        });
+        return res.data;
+    }
+    async getDiagnosticRun(runId) {
+        const res = await this.client.get(`/api/v2/diagnostic-runs/${runId}`);
+        return res.data;
+    }
+    async getDiagnosticRunResults(runId) {
+        const res = await this.client.get(`/api/v2/diagnostic-runs/${runId}/results`);
+        return res.data;
+    }
+    // Phase 2: Settings
+    async getSettings(category) {
+        const res = await this.client.get('/api/v2/settings', {
+            params: category ? { category } : {},
+        });
+        return res.data;
+    }
+    async updateSettings(updates) {
+        const res = await this.client.patch('/api/v2/settings', updates);
+        return res.data;
+    }
+    async getSecuritySettings() {
+        const res = await this.client.get('/api/v2/settings/security');
+        return res.data;
+    }
+    async getDatabaseInfo() {
+        const res = await this.client.get('/api/v2/settings/database');
+        return res.data;
+    }
+    // Phase 2: Notification channels
+    async listNotificationChannels() {
+        const res = await this.client.get('/api/v2/notification-channels');
+        return res.data;
+    }
+    async createNotificationChannel(channel) {
+        const res = await this.client.post('/api/v2/notification-channels', channel);
+        return res.data;
+    }
+    async updateNotificationChannel(channelId, updates) {
+        const res = await this.client.patch(`/api/v2/notification-channels/${channelId}`, updates);
+        return res.data;
+    }
+    async testNotificationChannel(channelId) {
+        const res = await this.client.post(`/api/v2/notification-channels/${channelId}/test`);
+        return res.data;
+    }
+    // Phase 2: Runbooks
+    async listRunbooks() {
+        const res = await this.client.get('/api/v2/runbooks');
+        return res.data;
+    }
+    async getRunbook(runbookId) {
+        const res = await this.client.get(`/api/v2/runbooks/${encodeURIComponent(runbookId)}`);
+        return res.data;
+    }
+    // Phase 2: Subnet discovery
+    async triggerSubnetDiscovery() {
+        const res = await this.client.post('/api/v2/subnets/discover');
+        return res.data;
+    }
+    async updateSubnet(subnetId, updates) {
+        const res = await this.client.patch(`/api/v2/subnets/${subnetId}`, updates);
+        return res.data;
+    }
+    async updateInterfaceSubnetDiscovery(hostId, interfaceName, enabled) {
+        const res = await this.client.patch('/api/v2/interfaces/subnet-discovery', {
+            host_id: hostId,
+            interface_name: interfaceName,
+            enabled,
+        });
+        return res.data;
+    }
+    // Phase 2: Agent management
+    async listAgents() {
+        const res = await this.client.get('/api/v2/agents');
         return res.data;
     }
     async listProbes(hostId) {

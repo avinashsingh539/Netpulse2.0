@@ -3,8 +3,20 @@ import { persist, createJSONStorage } from 'zustand/middleware';
 
 export interface ThemeState {
   theme: 'dark' | 'light';
+  userPreference: boolean;
   toggleTheme: () => void;
+  setTheme: (theme: 'dark' | 'light', userPreference?: boolean) => void;
 }
+
+export interface ApplicationSettingsState {
+  appName: string;
+  setAppName: (name: string) => void;
+}
+
+export const useApplicationSettingsStore = create<ApplicationSettingsState>((set) => ({
+  appName: 'NetPulse',
+  setAppName: (appName) => set({ appName }),
+}));
 
 export interface TimeRangePreset {
   label: string;
@@ -45,7 +57,12 @@ export const useThemeStore = create<ThemeState>()(
   persist(
     (set) => ({
       theme: 'dark',
-      toggleTheme: () => set((state) => ({ theme: state.theme === 'dark' ? 'light' : 'dark' })),
+      userPreference: false,
+      toggleTheme: () => set((state) => ({
+        theme: state.theme === 'dark' ? 'light' : 'dark',
+        userPreference: true,
+      })),
+      setTheme: (theme, userPreference = false) => set({ theme, userPreference }),
     }),
     { name: 'netpulse-theme', storage: createJSONStorage(() => localStorage) }
   )
@@ -71,7 +88,12 @@ export const useStore = create<StoreState>()(
   persist(
     (set) => ({
       theme: 'dark',
-      toggleTheme: () => set((state) => ({ theme: state.theme === 'dark' ? 'light' : 'dark' })),
+      userPreference: false,
+      toggleTheme: () => set((state) => ({
+        theme: state.theme === 'dark' ? 'light' : 'dark',
+        userPreference: true,
+      })),
+      setTheme: (theme, userPreference = false) => set({ theme, userPreference }),
       from: now - 3600000,
       to: now,
       live: false,

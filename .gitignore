@@ -40,6 +40,7 @@ test-results/
 (.venv)
 
 .bob/
+.kilo
 
 
 

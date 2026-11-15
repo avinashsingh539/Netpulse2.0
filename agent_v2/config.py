@@ -18,6 +18,7 @@ VALID_METRIC_IDS = {
     "disk.used_pct": "percent",
     "net.rx": "bytes_per_second",
     "net.tx": "bytes_per_second",
+    "net.interface_up": "boolean",
     "probe.latency": "milliseconds",
     "probe.loss": "percent",
     "probe.jitter": "milliseconds",

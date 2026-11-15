@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, Bell, BellOff, Check, ChevronRight, Edit2, Plus, RefreshCw, Settings, Trash2, X } from 'lucide-react';
 import { liveDataSource } from '../data/api/client';
-import type { Alert, AlertRule, AlertRuleCreate, AlertSummary } from '../data/types';
+import type { Alert, AlertRule, AlertRuleCreate, AlertSummary, Runbook } from '../data/types';
 import { EmptyState, ErrorState, LoadingState, PageHeader, Panel, StatusBadge, formatTimestamp } from '../components/ui/PagePrimitives';
+import { RunbookDialog } from '../components/RunbookDialog';
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -48,17 +49,35 @@ const CATEGORY_LABELS: Record<string, string> = {
   battery: 'Battery',
 };
 
+function relatedRunbookId(alert: Alert): string | null {
+  const metricId = (alert.metric_id ?? '').toLowerCase();
+  const code = alert.code.toLowerCase();
+  if (code.includes('heartbeat') || code.includes('offline')) return 'rb-host-not-responding';
+  if (metricId === 'cpu.total') return 'rb-high-cpu';
+  if (metricId === 'mem.used_pct') return 'rb-high-memory';
+  if (metricId === 'disk.used_pct' || alert.code.toLowerCase().includes('disk')) return 'rb-low-disk';
+  if (metricId === 'probe.loss' || code.includes('packet_loss')) return 'rb-packet-loss';
+  if (metricId.startsWith('probe.') || metricId.startsWith('net.') || /dns|internet|network/.test(code)) {
+    return 'rb-internet-unavailable';
+  }
+  return null;
+}
+
 // ── Alert detail panel ────────────────────────────────────────────────────────
 
-function AlertDetail({ alert, onClose, onAck, onResolve, onSilence }: {
+function AlertDetail({ alert, onClose, onAck, onResolve, onSilence, silenceMinutes }: {
   alert: Alert;
   onClose: () => void;
   onAck: (id: string) => void;
   onResolve: (id: string) => void;
   onSilence: (id: string) => void;
+  silenceMinutes: number;
 }) {
   const [full, setFull] = useState<Alert | null>(null);
   const [loading, setLoading] = useState(true);
+  const [runbook, setRunbook] = useState<Runbook | null>(null);
+  const [runbookError, setRunbookError] = useState<string | null>(null);
+  const [showRunbook, setShowRunbook] = useState(false);
 
   useEffect(() => {
     setLoading(true);
@@ -71,6 +90,25 @@ function AlertDetail({ alert, onClose, onAck, onResolve, onSilence }: {
   const a = full ?? alert;
   const dur = a.created_at ? durationLabel(Date.now() - a.created_at) : '—';
   const isSilenced = a.silenced_until && a.silenced_until > Date.now();
+  const runbookId = relatedRunbookId(a);
+
+  useEffect(() => {
+    if (!runbookId) {
+      setRunbook(null);
+      setRunbookError(null);
+      return;
+    }
+
+    let active = true;
+    setRunbook(null);
+    setRunbookError(null);
+    liveDataSource.getRunbook(runbookId)
+      .then(value => { if (active) setRunbook(value); })
+      .catch(cause => {
+        if (active) setRunbookError(cause instanceof Error ? cause.message : 'Failed to load related runbook');
+      });
+    return () => { active = false; };
+  }, [runbookId]);
 
   // Parse evidence JSON if present
   let evidence: Record<string, unknown> | null = null;
@@ -208,6 +246,27 @@ function AlertDetail({ alert, onClose, onAck, onResolve, onSilence }: {
             );
           })()}
 
+          {runbookId && (
+            <Panel title="Related troubleshooting runbook">
+              {runbookError ? (
+                <p className="text-xs text-[var(--color-critical)]">Could not load the related runbook: {runbookError}</p>
+              ) : runbook ? (
+                <div>
+                  <p className="text-xs font-medium">{runbook.title}</p>
+                  <p className="mt-1 text-xs text-[var(--color-text-secondary)]">{runbook.description}</p>
+                  <button
+                    onClick={() => setShowRunbook(true)}
+                    className="mt-3 rounded-md border border-[var(--color-border)] px-3 py-1.5 text-xs hover:bg-[var(--color-hover)]"
+                  >
+                    View diagnostic sequence
+                  </button>
+                </div>
+              ) : (
+                <p className="text-xs text-[var(--color-text-secondary)]">Loading related runbook…</p>
+              )}
+            </Panel>
+          )}
+
           {a.status !== 'resolved' && (
             <div className="flex flex-wrap gap-2">
               {a.status !== 'acknowledged' && (
@@ -216,7 +275,7 @@ function AlertDetail({ alert, onClose, onAck, onResolve, onSilence }: {
                 </button>
               )}
               <button onClick={() => onSilence(a.id)} className="inline-flex items-center gap-1.5 rounded-md border border-[var(--color-border)] px-3 py-1.5 text-xs hover:bg-[var(--color-hover)]">
-                <BellOff className="h-3 w-3" />Silence 1h
+                <BellOff className="h-3 w-3" />Silence {silenceMinutes >= 60 && silenceMinutes % 60 === 0 ? `${silenceMinutes / 60}h` : `${silenceMinutes}m`}
               </button>
               <button onClick={() => onResolve(a.id)} className="inline-flex items-center gap-1.5 rounded-md border border-[var(--color-border)] px-3 py-1.5 text-xs text-[var(--color-critical)] hover:bg-[var(--color-critical)]/10">
                 <Check className="h-3 w-3" />Resolve
@@ -238,6 +297,9 @@ function AlertDetail({ alert, onClose, onAck, onResolve, onSilence }: {
             </Panel>
           )}
         </div>
+      )}
+      {showRunbook && runbook && (
+        <RunbookDialog runbook={runbook} onClose={() => setShowRunbook(false)} />
       )}
     </aside>
   );
@@ -371,6 +433,7 @@ export default function Alerts() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [silenceMinutes, setSilenceMinutes] = useState(60);
   const timerRef = useRef<number | null>(null);
 
   const refreshAlerts = useCallback(async () => {
@@ -399,6 +462,12 @@ export default function Alerts() {
   useEffect(() => {
     void refreshAlerts();
     void refreshRules();
+    liveDataSource.getSettings('alerting')
+      .then(settings => {
+        const configured = Number(settings.alerting?.silence_default_minutes?.value);
+        if (Number.isFinite(configured) && configured > 0) setSilenceMinutes(configured);
+      })
+      .catch(cause => setActionError(cause instanceof Error ? cause.message : 'Failed to load alert silence setting'));
     timerRef.current = window.setInterval(() => { void refreshAlerts(); }, 10000);
     return () => { if (timerRef.current) window.clearInterval(timerRef.current); };
   }, [refreshAlerts, refreshRules]);
@@ -421,10 +490,10 @@ export default function Alerts() {
 
   const doSilence = useCallback(async (id: string) => {
     try {
-      await liveDataSource.silenceAlert(id, 3600);
+      await liveDataSource.silenceAlert(id, silenceMinutes * 60);
       void refreshAlerts();
     } catch (e) { setActionError(e instanceof Error ? e.message : 'Failed'); }
-  }, [refreshAlerts]);
+  }, [refreshAlerts, silenceMinutes]);
 
   const doSaveRule = useCallback(async (data: AlertRuleCreate) => {
     try {
@@ -641,6 +710,7 @@ export default function Alerts() {
           onAck={doAck}
           onResolve={doResolve}
           onSilence={doSilence}
+          silenceMinutes={silenceMinutes}
         />
       )}
 

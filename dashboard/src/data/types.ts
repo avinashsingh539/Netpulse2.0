@@ -12,7 +12,7 @@ export type LogLevel = 'debug' | 'info' | 'warn' | 'error' | 'fatal';
 
 export type ProbeResult = 'pass' | 'fail' | 'warn';
 
-export type MetricUnit = 'percent' | 'milliseconds' | 'bytes_per_second';
+export type MetricUnit = 'percent' | 'milliseconds' | 'bytes_per_second' | 'boolean';
 
 // Canonical metric identifiers - must match backend VALID_METRIC_IDS
 export const METRIC_IDS = {
@@ -21,6 +21,7 @@ export const METRIC_IDS = {
   DISK_USED_PCT: 'disk.used_pct',
   NET_RX: 'net.rx',
   NET_TX: 'net.tx',
+  NET_INTERFACE_UP: 'net.interface_up',
   PROBE_LATENCY: 'probe.latency',
   PROBE_LOSS: 'probe.loss',
   PROBE_JITTER: 'probe.jitter',
@@ -34,6 +35,7 @@ export const METRIC_UNITS: Record<MetricId, MetricUnit> = {
   [METRIC_IDS.DISK_USED_PCT]: 'percent',
   [METRIC_IDS.NET_RX]: 'bytes_per_second',
   [METRIC_IDS.NET_TX]: 'bytes_per_second',
+  [METRIC_IDS.NET_INTERFACE_UP]: 'boolean',
   [METRIC_IDS.PROBE_LATENCY]: 'milliseconds',
   [METRIC_IDS.PROBE_LOSS]: 'percent',
   [METRIC_IDS.PROBE_JITTER]: 'milliseconds',
@@ -46,6 +48,7 @@ export const METRIC_DISPLAY_NAMES: Record<MetricId, string> = {
   [METRIC_IDS.DISK_USED_PCT]: 'Disk Used',
   [METRIC_IDS.NET_RX]: 'Network RX',
   [METRIC_IDS.NET_TX]: 'Network TX',
+  [METRIC_IDS.NET_INTERFACE_UP]: 'Network Interface Status',
   [METRIC_IDS.PROBE_LATENCY]: 'Probe Latency',
   [METRIC_IDS.PROBE_LOSS]: 'Probe Packet Loss',
   [METRIC_IDS.PROBE_JITTER]: 'Probe Jitter',
@@ -82,8 +85,67 @@ export interface Subnet {
   name: string;
   cidr: string;
   description: string | null;
+  discovery_source: string;
+  gateway: string | null;
+  known_gateways?: string[];
+  discovered_at: number | null;
+  last_discovered_at: number | null;
   created_at: number;
   updated_at: number;
+  // Annotated by list endpoint
+  host_count?: number;
+  online_count?: number;
+  stale_count?: number;
+  offline_count?: number;
+  unknown_count?: number;
+  interfaces?: SubnetInterface[];
+  hosts?: SubnetHost[];
+  health_summary?: {
+    status: string;
+    measured_at: number | null;
+    detail: string;
+  };
+}
+
+export interface SubnetInterface {
+  host_id: string;
+  hostname?: string | null;
+  interface_name: string;
+  interface_type?: string | null;
+  adapter_class?: 'physical' | 'virtual' | 'vpn' | 'loopback' | 'unknown' | string;
+  is_virtual?: boolean;
+  ip_address: string;
+  discovered_at: number;
+}
+
+export interface InterfaceSubnetAssociation {
+  ip_address: string;
+  prefix_length: number | null;
+  cidr: string | null;
+  status: 'associated' | 'eligible' | 'unknown' | 'excluded' | 'loopback' | 'link_local' | 'multicast' | 'unspecified' | string;
+  subnet_id?: string;
+  name?: string;
+}
+
+export interface SubnetInterfaceInventory {
+  host_id: string;
+  hostname: string | null;
+  interface_name: string;
+  interface_type: string;
+  adapter_class: string;
+  is_virtual: boolean;
+  subnet_discovery_enabled: boolean;
+  ip_addresses: string[];
+  associations: InterfaceSubnetAssociation[];
+  updated_at: number;
+}
+
+export interface SubnetHost {
+  host_id: string;
+  hostname: string;
+  status: string;
+  last_ip: string | null;
+  last_seen: number | null;
 }
 
 export interface SubnetCreate {
@@ -115,6 +177,50 @@ export interface MetricListResponse {
   host_id: string;
   metric_id: string;
   points: MetricPointResponse[];
+}
+
+export interface NetworkHealthMeasurement {
+  value: number;
+  unit: string;
+  timestamp: number;
+  dimensions: Record<string, string>;
+}
+
+export type NetworkHealthMetricId =
+  | 'net.interface_up'
+  | 'net.rx'
+  | 'net.tx'
+  | 'probe.gateway'
+  | 'probe.latency'
+  | 'probe.jitter'
+  | 'probe.loss'
+  | 'probe.dns'
+  | 'internet.check';
+
+export interface NetworkHealthInterface {
+  host_id: string;
+  hostname: string;
+  host_status: HostStatus;
+  interface_name: string;
+  interface_type: string;
+  adapter_class: string;
+  ip_addresses: string[];
+  associations: InterfaceSubnetAssociation[];
+  updated_at: number;
+  measurements: Partial<Record<NetworkHealthMetricId, NetworkHealthMeasurement>>;
+}
+
+export interface NetworkHealthHostProbes {
+  host_id: string;
+  hostname: string;
+  measurements: Partial<Record<NetworkHealthMetricId, NetworkHealthMeasurement>>;
+}
+
+export interface NetworkHealthResponse {
+  window_from: number;
+  window_to: number;
+  interfaces: NetworkHealthInterface[];
+  host_probes: NetworkHealthHostProbes[];
 }
 
 export interface Probe {
@@ -276,6 +382,101 @@ export interface Diagnostic {
   severity: string;
   message: string | null;
   timestamp: number;
+}
+
+// Phase 2: Diagnostic runs
+export type DiagnosticCategory = 'network' | 'resource' | 'windows' | 'full';
+export type DiagnosticRunStatus = 'pending' | 'running' | 'completed' | 'failed';
+export type DiagnosticCheckStatus = 'pending' | 'running' | 'pass' | 'warning' | 'failure' | 'unavailable';
+
+export interface DiagnosticRun {
+  id: string;
+  host_id: string;
+  hostname?: string;
+  category: DiagnosticCategory;
+  status: DiagnosticRunStatus;
+  started_at: number;
+  completed_at: number | null;
+  operator: string | null;
+  results?: DiagnosticResult[];
+}
+
+export interface DiagnosticResult {
+  id: number;
+  run_id: string;
+  host_id: string;
+  check_id: string;
+  check_type: string;
+  check_name: string;
+  status: DiagnosticCheckStatus;
+  started_at: number | null;
+  completed_at: number | null;
+  duration_ms: number | null;
+  result_value: number | null;
+  result_unit: string | null;
+  evidence: Record<string, unknown> | null;
+  explanation: string | null;
+  recommendation: string | null;
+  error_detail: string | null;
+}
+
+// Phase 2: Settings
+export interface SettingEntry {
+  value: unknown;
+  raw_key: string;
+  updated_at: number;
+  updated_by: string | null;
+}
+
+export type Settings = Record<string, Record<string, SettingEntry>>;
+
+// Phase 2: Notification channels
+export interface NotificationChannel {
+  id: string;
+  channel_type: 'email' | 'webhook' | 'in_app';
+  name: string;
+  enabled: boolean;
+  config: Record<string, unknown>;
+  last_test_at: number | null;
+  last_test_result: 'success' | 'failure' | null;
+  last_test_error: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+// Phase 2: Runbooks
+export interface Runbook {
+  id: string;
+  title: string;
+  description: string;
+  symptoms: string[];
+  required_checks: string[];
+  steps: string[];
+  expected_outputs: string[];
+  decision_rules: string[];
+  remediation: string;
+  warnings: string[];
+}
+
+// Phase 2: Database info
+export interface DatabaseInfo {
+  db_path: string;
+  db_size_bytes: number;
+  schema_version: number;
+  table_counts: Record<string, number>;
+  wal_mode: boolean;
+  health_status: 'healthy' | 'failure';
+  health_details: string;
+  backup_status: 'not_configured' | string;
+}
+
+export interface SecuritySettings {
+  authentication_mode: string;
+  active_sessions: number;
+  session_ttl_seconds: number;
+  stored_operator_roles: Record<string, number>;
+  role_based_authorization_enforced: boolean;
+  remote_actions_enabled: boolean;
 }
 
 export interface FleetSummary {

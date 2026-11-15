@@ -48,6 +48,21 @@ vi.mock('echarts', () => ({
   })),
 }));
 
+vi.mock('../charts/TimeSeriesPanel', () => ({
+  default: ({ series, showLegend }: {
+    series: { name: string; data: { timestamp: number; value: number | null }[] }[];
+    showLegend?: boolean;
+  }) => (
+    <output
+      data-testid="time-series"
+      data-series-names={series.map(item => item.name).join('|')}
+      data-show-legend={String(showLegend ?? false)}
+    >
+      {JSON.stringify(series)}
+    </output>
+  ),
+}));
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 type HostStatus = 'online' | 'offline' | 'stale' | 'unknown';
@@ -627,6 +642,45 @@ describe('DeviceDetail', () => {
     await waitFor(() => {
       expect(screen.getAllByText(/65\.0/).length).toBeGreaterThan(0);
     });
+  });
+
+  it('keeps disk samples in separate partition series and excludes unidentified samples', async () => {
+    const now = Date.now();
+    mockGetHostMetrics = vi.fn().mockImplementation((_hostId: string, metricId: string) => {
+      if (metricId === 'disk.used_pct') {
+        return Promise.resolve({
+          host_id: 'agent-local-01',
+          metric_id: metricId,
+          points: [
+            { id: 1, host_id: 'agent-local-01', metric_id: metricId, value: 40, unit: 'percent', dimensions: { mountpoint: 'C:' }, timestamp: now - 3000 },
+            { id: 2, host_id: 'agent-local-01', metric_id: metricId, value: 89, unit: 'percent', dimensions: { mountpoint: 'D:' }, timestamp: now - 2000 },
+            { id: 3, host_id: 'agent-local-01', metric_id: metricId, value: 42, unit: 'percent', dimensions: { mountpoint: 'C:' }, timestamp: now - 1000 },
+            { id: 4, host_id: 'agent-local-01', metric_id: metricId, value: 50, unit: 'percent', dimensions: {}, timestamp: now },
+          ],
+        });
+      }
+      return Promise.resolve(emptyMetricResponse(metricId));
+    });
+
+    renderDeviceDetail();
+    await screen.findByText('agent-local-01');
+    await screen.findByText(/2 partition\(s\): C:, D:/);
+
+    const diskChart = screen.getAllByTestId('time-series')
+      .find(element => element.getAttribute('data-series-names') === 'C:|D:');
+    expect(diskChart).toBeDefined();
+    expect(diskChart?.getAttribute('data-show-legend')).toBe('true');
+    const series = JSON.parse(diskChart?.textContent ?? '[]');
+    expect(series).toHaveLength(2);
+    expect(series[0].name).toBe('C:');
+    expect(series[0].data).toEqual([
+      { timestamp: now - 3000, value: 40 },
+      { timestamp: now - 1000, value: 42 },
+    ]);
+    expect(series[1].name).toBe('D:');
+    expect(series[1].data).toEqual([{ timestamp: now - 2000, value: 89 }]);
+    expect(screen.getByText(/Omitted 1 disk sample\(s\) without a mountpoint/)).toBeInTheDocument();
+    expect(screen.getByText(/aggregate core usage.*logical CPU count/)).toBeInTheDocument();
   });
 
   it('24. separate disk partition series — no data mixing', async () => {

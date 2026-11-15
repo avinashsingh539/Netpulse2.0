@@ -10,11 +10,7 @@ beforeEach(() => {
   setPreset('1h', 60);
   setLive(false);
   // Reset theme store
-  const { toggleTheme } = useThemeStore.getState();
-  // Ensure dark theme
-  if (useThemeStore.getState().theme === 'light') {
-    toggleTheme();
-  }
+  useThemeStore.getState().setTheme('dark', false);
 });
 
 describe('useTimeRangeStore', () => {
@@ -64,5 +60,11 @@ describe('useThemeStore', () => {
     toggleTheme();
     state = useThemeStore.getState();
     expect(state.theme).toBe('dark');
+  });
+
+  it('persists an explicit user appearance preference', () => {
+    useThemeStore.getState().toggleTheme();
+    const stored = JSON.parse(localStorage.getItem('netpulse-theme') ?? '{}');
+    expect(stored.state).toMatchObject({ theme: 'light', userPreference: true });
   });
 });

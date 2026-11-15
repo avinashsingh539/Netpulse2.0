@@ -4,17 +4,52 @@
 
 export const EM_DASH = '\u2014';
 
-// Format a UTC epoch millisecond timestamp as a local date/time string
+let displayTimezone = 'UTC';
+let displayDateFormat = 'locale';
+
+export function configureDateDisplay(timezone: string, dateFormat: string) {
+  displayTimezone = timezone || 'local';
+  displayDateFormat = dateFormat || 'locale';
+}
+
 export function formatTimestamp(ms: number | null | undefined): string {
   if (ms === null || ms === undefined) return EM_DASH;
-  return new Date(ms).toLocaleString(undefined, {
+  const date = new Date(ms);
+  const options: Intl.DateTimeFormatOptions = {
     year: 'numeric',
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
-  });
+  };
+  if (displayTimezone !== 'local') options.timeZone = displayTimezone;
+  if (displayDateFormat === 'locale') return date.toLocaleString(undefined, options);
+
+  const parts = new Intl.DateTimeFormat('en-US', {
+    ...options,
+    month: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  const year = values.year;
+  const month = values.month;
+  const day = values.day;
+  const time = `${values.hour}:${values.minute}:${values.second}`;
+  if (displayDateFormat === 'MM/DD/YYYY HH:mm:ss') return `${month}/${day}/${year} ${time}`;
+  if (displayDateFormat === 'DD/MM/YYYY HH:mm:ss') return `${day}/${month}/${year} ${time}`;
+  return `${year}-${month}-${day} ${time}`;
+}
+
+export function formatTime(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return EM_DASH;
+  const options: Intl.DateTimeFormatOptions = {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  };
+  if (displayTimezone !== 'local') options.timeZone = displayTimezone;
+  return new Date(ms).toLocaleTimeString(undefined, options);
 }
 
 // Format a UTC epoch millisecond timestamp as a relative time (e.g. "2m ago")

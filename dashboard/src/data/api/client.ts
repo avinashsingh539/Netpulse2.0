@@ -23,6 +23,8 @@ import type {
   ProcessSnapshot,
   DiskPartition,
   LogEvent,
+  SubnetInterfaceInventory,
+  NetworkHealthResponse,
 } from '../types';
 
 // Use same-origin requests by default; Vite proxies /api to FastAPI.
@@ -137,6 +139,11 @@ export class LiveDataSource implements DataSource {
     return res.data as Subnet;
   }
 
+  async listSubnetInterfaces(): Promise<SubnetInterfaceInventory[]> {
+    const res = await this.client.get('/api/v2/subnet-interfaces');
+    return res.data as SubnetInterfaceInventory[];
+  }
+
   async createSubnet(subnet: SubnetCreate) {
     const res = await this.client.post('/api/v2/subnets', subnet);
     return res.data as Subnet;
@@ -178,6 +185,17 @@ export class LiveDataSource implements DataSource {
       },
     });
     return res.data as MetricListResponse;
+  }
+
+  async getNetworkHealth(filters: {
+    host_id?: string;
+    interface_name?: string;
+    subnet_id?: string;
+    from: number;
+    to: number;
+  }) {
+    const res = await this.client.get('/api/v2/network-health', { params: filters });
+    return res.data as NetworkHealthResponse;
   }
 
   async ingestMetrics(hostId: string, points: MetricPoint[]) {
@@ -265,6 +283,133 @@ export class LiveDataSource implements DataSource {
   async listDiagnostics(hostId: string) {
     const res = await this.client.get(`/api/v2/hosts/${hostId}/diagnostics`);
     return res.data as Diagnostic[];
+  }
+
+  // Phase 2: Diagnostic runs
+  async createDiagnosticRun(hostId: string, category: string, operator?: string) {
+    const res = await this.client.post('/api/v2/diagnostic-runs', {
+      host_id: hostId,
+      category,
+      ...(operator ? { operator } : {}),
+    });
+    return res.data as import('../types').DiagnosticRun;
+  }
+
+  async listDiagnosticRuns(hostId?: string, limit = 20) {
+    const res = await this.client.get('/api/v2/diagnostic-runs', {
+      params: { host_id: hostId, limit },
+    });
+    return res.data as import('../types').DiagnosticRun[];
+  }
+
+  async getDiagnosticRun(runId: string) {
+    const res = await this.client.get(`/api/v2/diagnostic-runs/${runId}`);
+    return res.data as import('../types').DiagnosticRun;
+  }
+
+  async getDiagnosticRunResults(runId: string) {
+    const res = await this.client.get(`/api/v2/diagnostic-runs/${runId}/results`);
+    return res.data as import('../types').DiagnosticResult[];
+  }
+
+  // Phase 2: Settings
+  async getSettings(category?: string) {
+    const res = await this.client.get('/api/v2/settings', {
+      params: category ? { category } : {},
+    });
+    return res.data as import('../types').Settings;
+  }
+
+  async updateSettings(updates: Record<string, unknown>) {
+    const res = await this.client.patch('/api/v2/settings', updates);
+    return res.data as { updated: string[]; count: number };
+  }
+
+  async getSecuritySettings() {
+    const res = await this.client.get('/api/v2/settings/security');
+    return res.data as import('../types').SecuritySettings;
+  }
+
+  async getDatabaseInfo() {
+    const res = await this.client.get('/api/v2/settings/database');
+    return res.data as import('../types').DatabaseInfo;
+  }
+
+  // Phase 2: Notification channels
+  async listNotificationChannels() {
+    const res = await this.client.get('/api/v2/notification-channels');
+    return res.data as import('../types').NotificationChannel[];
+  }
+
+  async createNotificationChannel(channel: {
+    channel_type: 'email' | 'webhook' | 'in_app';
+    name: string;
+    enabled?: boolean;
+    config?: Record<string, unknown>;
+  }) {
+    const res = await this.client.post('/api/v2/notification-channels', channel);
+    return res.data as import('../types').NotificationChannel;
+  }
+
+  async updateNotificationChannel(channelId: string, updates: {
+    name?: string;
+    enabled?: boolean;
+    config?: Record<string, unknown>;
+  }) {
+    const res = await this.client.patch(`/api/v2/notification-channels/${channelId}`, updates);
+    return res.data as import('../types').NotificationChannel;
+  }
+
+  async testNotificationChannel(channelId: string) {
+    const res = await this.client.post(`/api/v2/notification-channels/${channelId}/test`);
+    return res.data as { channel_id: string; result: string; error: string | null; tested_at: number };
+  }
+
+  // Phase 2: Runbooks
+  async listRunbooks() {
+    const res = await this.client.get('/api/v2/runbooks');
+    return res.data as import('../types').Runbook[];
+  }
+
+  async getRunbook(runbookId: string) {
+    const res = await this.client.get(`/api/v2/runbooks/${encodeURIComponent(runbookId)}`);
+    return res.data as import('../types').Runbook;
+  }
+
+  // Phase 2: Subnet discovery
+  async triggerSubnetDiscovery() {
+    const res = await this.client.post('/api/v2/subnets/discover');
+    return res.data as {
+      discovered: number;
+      updated: number;
+      new_cidrs: string[];
+      interfaces_processed: number;
+    };
+  }
+
+  async updateSubnet(subnetId: string, updates: { name?: string; cidr?: string; description?: string | null; gateway?: string | null }) {
+    const res = await this.client.patch(`/api/v2/subnets/${subnetId}`, updates);
+    return res.data as import('../types').Subnet;
+  }
+
+  async updateInterfaceSubnetDiscovery(hostId: string, interfaceName: string, enabled: boolean) {
+    const res = await this.client.patch('/api/v2/interfaces/subnet-discovery', {
+      host_id: hostId,
+      interface_name: interfaceName,
+      enabled,
+    });
+    return res.data as {
+      host_id: string;
+      interface_name: string;
+      subnet_discovery_enabled: boolean;
+      new_cidrs: string[];
+    };
+  }
+
+  // Phase 2: Agent management
+  async listAgents() {
+    const res = await this.client.get('/api/v2/agents');
+    return res.data as Array<Record<string, unknown>>;
   }
 
   async listProbes(hostId: string) {

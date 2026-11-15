@@ -73,6 +73,27 @@ def client():
     return TestClient(app)
 
 
+@pytest.fixture
+def cleanup_network_health_test_data():
+    yield
+
+    import aiosqlite
+
+    async def _cleanup():
+        db = await aiosqlite.connect(os.environ["NETPULSE_DB_V2_PATH"])
+        await db.execute("PRAGMA foreign_keys = ON")
+        await db.execute("DELETE FROM hosts WHERE host_id='network-health-host'")
+        await db.execute(
+            "DELETE FROM subnets WHERE id IN "
+            "('auto-172-30-11-0-24', 'auto-172-30-12-0-24')"
+        )
+        await db.execute("DELETE FROM events WHERE host_id='network-health-host'")
+        await db.commit()
+        await db.close()
+
+    asyncio.run(_cleanup())
+
+
 def _insert_enrollment_token(db_path, token_id, token_hash, host_id):
     """Insert an enrollment token into the given database path."""
     import aiosqlite
@@ -281,6 +302,71 @@ def test_existing_process_table_migrates_without_losing_rows(tmp_path):
     assert saved == ("legacy-host", 123, "existing-process", None, None)
 
 
+def test_v7_subnet_memberships_migrate_without_losing_data(tmp_path):
+    import sqlite3
+    from server.db_v2 import SCHEMA, SCHEMA_VERSION, initialize
+
+    db_path = tmp_path / "legacy_subnets.db"
+    legacy_schema = SCHEMA.replace("    last_discovered_at INTEGER,\n", "")
+    legacy_schema = legacy_schema.replace("    adapter_class TEXT NOT NULL DEFAULT 'unknown',\n", "")
+    legacy_schema = legacy_schema.replace("    subnet_discovery_enabled INTEGER,\n", "")
+    legacy_schema = legacy_schema.replace(
+        "UNIQUE(subnet_id, host_id, interface_name, ip_address)",
+        "UNIQUE(subnet_id, host_id, interface_name)",
+    )
+    assert legacy_schema != SCHEMA, "The test must construct the earlier Phase 2 schema"
+
+    connection = sqlite3.connect(db_path)
+    connection.executescript(legacy_schema)
+    now = int(time.time() * 1000)
+    connection.execute(
+        "INSERT INTO subnets(id, name, cidr, discovery_source, discovered_at, created_at, updated_at) "
+        "VALUES ('auto-old', 'Old subnet', '10.10.0.0/24', 'auto', ?, ?, ?)",
+        (now, now, now),
+    )
+    connection.execute(
+        "INSERT INTO hosts(host_id, subnet_id, hostname, status, first_seen, created_at, updated_at) "
+        "VALUES ('legacy-subnet-host', 'auto-old', 'legacy-subnet-host', 'online', ?, ?, ?)",
+        (now, now, now),
+    )
+    connection.execute(
+        "INSERT INTO interface_inventory(host_id, interface_name, interface_type, ip_addresses, "
+        "prefix_lengths, netmasks, created_at, updated_at) "
+        "VALUES ('legacy-subnet-host', 'Ethernet', 'ethernet', '[\"10.10.0.10\"]', '[24]', "
+        "'[\"255.255.255.0\"]', ?, ?)",
+        (now, now),
+    )
+    connection.execute(
+        "INSERT INTO subnet_interfaces(subnet_id, host_id, interface_name, ip_address, discovered_at) "
+        "VALUES ('auto-old', 'legacy-subnet-host', 'Ethernet', '10.10.0.10', ?)",
+        (now,),
+    )
+    connection.commit()
+    connection.close()
+
+    asyncio.run(initialize(str(db_path)))
+
+    connection = sqlite3.connect(db_path)
+    membership = connection.execute(
+        "SELECT subnet_id, host_id, interface_name, ip_address FROM subnet_interfaces"
+    ).fetchall()
+    connection.execute(
+        "INSERT INTO subnet_interfaces(subnet_id, host_id, interface_name, ip_address, discovered_at) "
+        "VALUES ('auto-old', 'legacy-subnet-host', 'Ethernet', '10.10.0.11', ?)",
+        (now,),
+    )
+    subnet_columns = {row[1] for row in connection.execute("PRAGMA table_info(subnets)")}
+    interface_columns = {row[1] for row in connection.execute("PRAGMA table_info(interface_inventory)")}
+    version = connection.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
+    connection.commit()
+    connection.close()
+
+    assert membership == [("auto-old", "legacy-subnet-host", "Ethernet", "10.10.0.10")]
+    assert {"last_discovered_at"}.issubset(subnet_columns)
+    assert {"adapter_class", "subnet_discovery_enabled"}.issubset(interface_columns)
+    assert version == SCHEMA_VERSION
+
+
 class TestEnrollmentLifecycle:
     def test_token_endpoint_creates_pending_host_and_enrolls(self, client, monkeypatch):
         import server.main_v2 as main_v2
@@ -415,6 +501,141 @@ class TestInventoryUpserts:
         interface_count, partition_count = asyncio.run(row_counts())
         assert interface_count == 1
         assert partition_count == 1
+
+
+class TestSubnetDiscovery:
+    @staticmethod
+    def _dashboard_headers(client):
+        response = client.post(
+            "/api/v2/auth/login",
+            json={"token": os.environ["NETPULSE_DASHBOARD_TOKEN"]},
+        )
+        assert response.status_code == 200
+        return {"x-dashboard-token": response.json()["session_token"]}
+
+    def test_multiple_subnets_prefixes_and_virtual_adapter_policy(self, client):
+        host_id = "subnet-discovery-host"
+        token = _generate_and_insert_token(client, host_id, os.environ["NETPULSE_DB_V2_PATH"])
+        enrolled = _enroll_host(client, host_id, host_id, token)
+        agent_headers = {"x-agent-token": enrolled["credential"]}
+        dashboard_headers = self._dashboard_headers(client)
+
+        interfaces = [
+            {
+                "host_id": host_id, "interface_name": "Wi-Fi", "interface_type": "wifi",
+                "adapter_class": "physical", "is_virtual": False,
+                "ip_addresses": ["10.61.1.63", "10.61.1.64"],
+                "prefix_lengths": [24, 24],
+                "netmasks": ["255.255.255.0", "255.255.255.0"],
+            },
+            {
+                "host_id": host_id, "interface_name": "Ethernet 2", "interface_type": "virtual",
+                "adapter_class": "virtual", "is_virtual": True,
+                "ip_addresses": ["192.168.56.1"], "prefix_lengths": [None],
+                "netmasks": ["255.255.255.0"],
+            },
+            {
+                "host_id": host_id, "interface_name": "Auxiliary", "interface_type": "unknown",
+                "adapter_class": "unknown", "is_virtual": True,
+                "ip_addresses": ["169.254.4.20", "127.0.0.1"],
+                "prefix_lengths": [16, 8], "netmasks": ["255.255.0.0", "255.0.0.0"],
+            },
+            {
+                "host_id": host_id, "interface_name": "No prefix", "interface_type": "ethernet",
+                "adapter_class": "unknown", "is_virtual": False,
+                "ip_addresses": ["172.20.1.5"], "prefix_lengths": [None], "netmasks": [None],
+            },
+        ]
+        for interface in interfaces:
+            response = client.post(
+                "/api/v2/interface", json=interface, headers=agent_headers,
+            )
+            assert response.status_code == 201, response.text
+
+        assert client.post("/api/v2/subnets/discover").status_code == 401
+        discovery = client.post(
+            "/api/v2/subnets/discover", headers=dashboard_headers,
+        )
+        assert discovery.status_code == 200, discovery.text
+        assert discovery.json()["new_cidrs"] == []
+        assert discovery.json()["updated"] == 2
+
+        subnet_list = client.get("/api/v2/subnets").json()
+        assert len(subnet_list) == 1
+        wifi_subnet = subnet_list[0]
+        assert wifi_subnet["cidr"] == "10.61.1.0/24"
+        assert wifi_subnet["host_count"] == 1
+        assert len(wifi_subnet["interfaces"]) == 2
+        assert wifi_subnet["last_discovered_at"] is not None
+        assert wifi_subnet["health_summary"]["status"] == "unavailable"
+
+        inventory = client.get(
+            "/api/v2/subnet-interfaces", headers=dashboard_headers,
+        )
+        assert inventory.status_code == 200, inventory.text
+        by_name = {item["interface_name"]: item for item in inventory.json()}
+        assert by_name["Ethernet 2"]["subnet_discovery_enabled"] is False
+        assert by_name["Auxiliary"]["associations"][0]["status"] == "link_local"
+        assert by_name["Auxiliary"]["associations"][1]["status"] == "loopback"
+        assert by_name["No prefix"]["associations"][0]["cidr"] is None
+        assert by_name["No prefix"]["associations"][0]["status"] == "unknown"
+
+        enabled = client.patch(
+            "/api/v2/interfaces/subnet-discovery",
+            json={"host_id": host_id, "interface_name": "Ethernet 2", "enabled": True},
+            headers=dashboard_headers,
+        )
+        assert enabled.status_code == 200, enabled.text
+        assert enabled.json()["new_cidrs"] == ["192.168.56.0/24"]
+        subnet_list = client.get("/api/v2/subnets").json()
+        by_cidr = {item["cidr"]: item for item in subnet_list}
+        assert set(by_cidr) == {"10.61.1.0/24", "192.168.56.0/24"}
+        assert by_cidr["192.168.56.0/24"]["host_count"] == 1
+        assert len(by_cidr["10.61.1.0/24"]["interfaces"]) == 2
+
+        subnet_id = by_cidr["10.61.1.0/24"]["id"]
+        corrected = client.patch(
+            f"/api/v2/subnets/{subnet_id}",
+            json={"cidr": "10.61.0.0/16", "name": "Office Wi-Fi", "gateway": "10.61.1.1"},
+            headers=dashboard_headers,
+        )
+        assert corrected.status_code == 200, corrected.text
+        assert corrected.json()["cidr"] == "10.61.0.0/16"
+        assert corrected.json()["gateway"] == "10.61.1.1"
+
+        rediscovery = client.post(
+            "/api/v2/subnets/discover", headers=dashboard_headers,
+        )
+        assert rediscovery.status_code == 200, rediscovery.text
+        after_correction = client.get("/api/v2/subnets").json()
+        assert "10.61.1.0/24" not in {subnet["cidr"] for subnet in after_correction}
+        corrected_subnet = next(subnet for subnet in after_correction if subnet["id"] == subnet_id)
+        assert corrected_subnet["host_count"] == 1
+        assert len(corrected_subnet["interfaces"]) == 2
+
+        rejected = client.patch(
+            f"/api/v2/subnets/{subnet_id}",
+            json={"cidr": "192.168.0.0/16"},
+            headers=dashboard_headers,
+        )
+        assert rejected.status_code == 409
+
+        unauthenticated = client.get("/api/v2/subnet-interfaces")
+        assert unauthenticated.status_code == 401
+
+        async def event_types():
+            import aiosqlite
+            async with aiosqlite.connect(os.environ["NETPULSE_DB_V2_PATH"]) as db:
+                cursor = await db.execute(
+                    "SELECT event_type FROM events WHERE host_id=?",
+                    (host_id,),
+                )
+                return {row[0] for row in await cursor.fetchall()}
+
+        events = asyncio.run(event_types())
+        assert "subnet.discovered" in events
+        assert "subnet.membership.changed" in events
+        assert "subnet.interface_policy.updated" in events
 
 
 class TestHeartbeat:
@@ -721,3 +942,145 @@ class TestHistoricalMetrics:
         pts = response.json()["points"]
         net_tx_pts = [p for p in pts if p["metric_id"] == "net.tx" and p["value"] == 500.0]
         assert len(net_tx_pts) == 0, "2h-old sample must not appear in a 30-min query"
+
+
+class TestNetworkHealthEndpoint:
+    def test_requires_auth_and_filters_real_interface_measurements(
+        self, client, cleanup_network_health_test_data,
+    ):
+        host_id = "network-health-host"
+        token = _generate_and_insert_token(client, host_id, os.environ["NETPULSE_DB_V2_PATH"])
+        enrolled = _enroll_host(client, host_id, host_id, token)
+        agent_headers = {"x-agent-token": enrolled["credential"]}
+        login = client.post(
+            "/api/v2/auth/login",
+            json={"token": os.environ["NETPULSE_DASHBOARD_TOKEN"]},
+        )
+        assert login.status_code == 200
+        dashboard_headers = {"x-dashboard-token": login.json()["session_token"]}
+
+        interfaces = [
+            {
+                "host_id": host_id, "interface_name": "Wi-Fi", "interface_type": "wifi",
+                "adapter_class": "physical", "ip_addresses": ["172.30.11.25"],
+                "prefix_lengths": [24], "netmasks": ["255.255.255.0"],
+            },
+            {
+                "host_id": host_id, "interface_name": "Ethernet", "interface_type": "ethernet",
+                "adapter_class": "physical", "ip_addresses": ["172.30.12.25"],
+                "prefix_lengths": [24], "netmasks": ["255.255.255.0"],
+            },
+        ]
+        for interface in interfaces:
+            response = client.post(
+                "/api/v2/interface", json=interface, headers=agent_headers,
+            )
+            assert response.status_code == 201, response.text
+
+        now = int(time.time() * 1000)
+        points = [
+            {
+                "metric_id": "net.interface_up", "value": 1, "unit": "boolean",
+                "dimensions": {"interface": "Wi-Fi"}, "timestamp": now,
+            },
+            {
+                "metric_id": "net.rx", "value": 1250, "unit": "bytes_per_second",
+                "dimensions": {"interface": "Wi-Fi"}, "timestamp": now,
+            },
+            {
+                "metric_id": "net.tx", "value": 725, "unit": "bytes_per_second",
+                "dimensions": {"interface": "Wi-Fi"}, "timestamp": now,
+            },
+            {
+                "metric_id": "probe.gateway", "value": 1, "unit": "boolean",
+                "dimensions": {
+                    "target": "172.30.11.1", "interface_ip": "172.30.11.25",
+                    "interface": "Wi-Fi",
+                },
+                "timestamp": now,
+            },
+            {
+                "metric_id": "probe.latency", "value": 8.5, "unit": "milliseconds",
+                "dimensions": {"target": "172.30.11.1", "interface": "Wi-Fi"},
+                "timestamp": now,
+            },
+            {
+                "metric_id": "probe.jitter", "value": 1.25, "unit": "milliseconds",
+                "dimensions": {"target": "172.30.11.1", "interface": "Wi-Fi"},
+                "timestamp": now,
+            },
+            {
+                "metric_id": "probe.loss", "value": 0, "unit": "percent",
+                "dimensions": {"target": "172.30.11.1", "interface": "Wi-Fi"},
+                "timestamp": now,
+            },
+            {
+                "metric_id": "probe.dns", "value": 1, "unit": "boolean",
+                "dimensions": {"target": "example.com"}, "timestamp": now,
+            },
+            {
+                "metric_id": "probe.dns", "value": 0, "unit": "boolean",
+                "dimensions": {"target": "example.com"}, "timestamp": now - 2 * 60 * 60_000,
+            },
+            {
+                "metric_id": "internet.check", "value": 1, "unit": "boolean",
+                "dimensions": {"target": "1.1.1.1:443"}, "timestamp": now,
+            },
+        ]
+        ingestion = client.post(
+            "/api/v2/metrics",
+            json={"host_id": host_id, "points": points},
+            headers=agent_headers,
+        )
+        assert ingestion.status_code == 202, ingestion.text
+
+        assert client.get("/api/v2/network-health").status_code == 401
+        subnet_id = "auto-172-30-11-0-24"
+        response = client.get(
+            "/api/v2/network-health",
+            params={
+                "host_id": host_id,
+                "interface_name": "Wi-Fi",
+                "subnet_id": subnet_id,
+                "from": now - 60 * 60_000,
+                "to": now + 1000,
+            },
+            headers=dashboard_headers,
+        )
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert len(result["interfaces"]) == 1
+        interface = result["interfaces"][0]
+        assert interface["interface_name"] == "Wi-Fi"
+        assert interface["associations"][0]["subnet_id"] == subnet_id
+        assert interface["measurements"]["net.interface_up"]["value"] == 1
+        assert interface["measurements"]["net.rx"]["value"] == 1250
+        assert interface["measurements"]["probe.gateway"]["dimensions"]["target"] == "172.30.11.1"
+        assert interface["measurements"]["probe.jitter"]["value"] == 1.25
+        assert result["host_probes"][0]["measurements"]["probe.dns"]["value"] == 1
+        assert result["host_probes"][0]["measurements"]["internet.check"]["value"] == 1
+        subnet = next(
+            item for item in client.get("/api/v2/subnets").json()
+            if item["id"] == subnet_id
+        )
+        assert subnet["health_summary"]["status"] == "measured"
+        assert subnet["health_summary"]["measured_at"] == now
+        assert "interface link up/down/not measured: 1/0/0" in subnet["health_summary"]["detail"]
+        assert "gateway ICMP reply/no reply/not measured: 1/0/0" in subnet["health_summary"]["detail"]
+        assert subnet["gateway"] == "172.30.11.1"
+        assert subnet["known_gateways"] == ["172.30.11.1"]
+
+        no_match = client.get(
+            "/api/v2/network-health",
+            params={
+                "host_id": host_id,
+                "interface_name": "Ethernet",
+                "subnet_id": subnet_id,
+                "from": now - 60 * 60_000,
+                "to": now + 1000,
+            },
+            headers=dashboard_headers,
+        )
+        assert no_match.status_code == 200, no_match.text
+        assert no_match.json()["interfaces"] == []
+        assert no_match.json()["host_probes"] == []

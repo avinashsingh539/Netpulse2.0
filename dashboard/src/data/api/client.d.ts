@@ -1,5 +1,5 @@
 import type { DataSource } from './index';
-import type { Host, HostCreate, HostUpdate, Subnet, SubnetCreate, MetricPoint, MetricListResponse, FleetSummary, Alert, AlertRule, AlertRuleCreate, AlertSummary, EventRecord, Incident, Diagnostic, Probe, ProcessSnapshot, DiskPartition, LogEvent } from '../types';
+import type { Host, HostCreate, HostUpdate, Subnet, SubnetCreate, MetricPoint, MetricListResponse, FleetSummary, Alert, AlertRule, AlertRuleCreate, AlertSummary, EventRecord, Incident, Diagnostic, Probe, ProcessSnapshot, DiskPartition, LogEvent, SubnetInterfaceInventory, NetworkHealthResponse } from '../types';
 export declare class LiveDataSource implements DataSource {
     private client;
     private sessionToken;
@@ -16,12 +16,20 @@ export declare class LiveDataSource implements DataSource {
     fleetSummary(): Promise<FleetSummary>;
     listSubnets(): Promise<Subnet[]>;
     getSubnet(id: string): Promise<Subnet>;
+    listSubnetInterfaces(): Promise<SubnetInterfaceInventory[]>;
     createSubnet(subnet: SubnetCreate): Promise<Subnet>;
     listHosts(): Promise<Host[]>;
     getHost(id: string): Promise<Host>;
     createHost(host: HostCreate): Promise<Host>;
     updateHost(id: string, updates: HostUpdate): Promise<Host>;
     getHostMetrics(hostId: string, metricId?: string, limit?: number, fromTs?: number, toTs?: number): Promise<MetricListResponse>;
+    getNetworkHealth(filters: {
+        host_id?: string;
+        interface_name?: string;
+        subnet_id?: string;
+        from: number;
+        to: number;
+    }): Promise<NetworkHealthResponse>;
     ingestMetrics(hostId: string, points: MetricPoint[]): Promise<{
         accepted: boolean;
         batch_id: string;
@@ -57,6 +65,56 @@ export declare class LiveDataSource implements DataSource {
     }): Promise<EventRecord[]>;
     listIncidents(): Promise<Incident[]>;
     listDiagnostics(hostId: string): Promise<Diagnostic[]>;
+    createDiagnosticRun(hostId: string, category: string, operator?: string): Promise<import("../types").DiagnosticRun>;
+    listDiagnosticRuns(hostId?: string, limit?: number): Promise<import("../types").DiagnosticRun[]>;
+    getDiagnosticRun(runId: string): Promise<import("../types").DiagnosticRun>;
+    getDiagnosticRunResults(runId: string): Promise<import("../types").DiagnosticResult[]>;
+    getSettings(category?: string): Promise<import("../types").Settings>;
+    updateSettings(updates: Record<string, unknown>): Promise<{
+        updated: string[];
+        count: number;
+    }>;
+    getSecuritySettings(): Promise<import("../types").SecuritySettings>;
+    getDatabaseInfo(): Promise<import("../types").DatabaseInfo>;
+    listNotificationChannels(): Promise<import("../types").NotificationChannel[]>;
+    createNotificationChannel(channel: {
+        channel_type: 'email' | 'webhook' | 'in_app';
+        name: string;
+        enabled?: boolean;
+        config?: Record<string, unknown>;
+    }): Promise<import("../types").NotificationChannel>;
+    updateNotificationChannel(channelId: string, updates: {
+        name?: string;
+        enabled?: boolean;
+        config?: Record<string, unknown>;
+    }): Promise<import("../types").NotificationChannel>;
+    testNotificationChannel(channelId: string): Promise<{
+        channel_id: string;
+        result: string;
+        error: string | null;
+        tested_at: number;
+    }>;
+    listRunbooks(): Promise<import("../types").Runbook[]>;
+    getRunbook(runbookId: string): Promise<import("../types").Runbook>;
+    triggerSubnetDiscovery(): Promise<{
+        discovered: number;
+        updated: number;
+        new_cidrs: string[];
+        interfaces_processed: number;
+    }>;
+    updateSubnet(subnetId: string, updates: {
+        name?: string;
+        cidr?: string;
+        description?: string | null;
+        gateway?: string | null;
+    }): Promise<Subnet>;
+    updateInterfaceSubnetDiscovery(hostId: string, interfaceName: string, enabled: boolean): Promise<{
+        host_id: string;
+        interface_name: string;
+        subnet_discovery_enabled: boolean;
+        new_cidrs: string[];
+    }>;
+    listAgents(): Promise<Record<string, unknown>[]>;
     listProbes(hostId: string): Promise<Probe[]>;
     listProcessSnapshots(hostId: string): Promise<ProcessSnapshot[]>;
     listPartitions(hostId: string): Promise<DiskPartition[]>;

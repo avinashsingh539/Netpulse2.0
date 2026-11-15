@@ -9,6 +9,7 @@ export const METRIC_DISPLAY_NAMES = {
     [METRIC_IDS.DISK_USED_PCT]: 'Disk Used',
     [METRIC_IDS.NET_RX]: 'Network RX',
     [METRIC_IDS.NET_TX]: 'Network TX',
+    [METRIC_IDS.NET_INTERFACE_UP]: 'Interface Status',
     [METRIC_IDS.PROBE_LATENCY]: 'Probe Latency',
     [METRIC_IDS.PROBE_LOSS]: 'Probe Packet Loss',
     [METRIC_IDS.PROBE_JITTER]: 'Probe Jitter',
@@ -20,6 +21,7 @@ export const METRIC_SHORT_NAMES = {
     [METRIC_IDS.DISK_USED_PCT]: 'Disk',
     [METRIC_IDS.NET_RX]: 'RX',
     [METRIC_IDS.NET_TX]: 'TX',
+    [METRIC_IDS.NET_INTERFACE_UP]: 'Link',
     [METRIC_IDS.PROBE_LATENCY]: 'Latency',
     [METRIC_IDS.PROBE_LOSS]: 'Loss',
     [METRIC_IDS.PROBE_JITTER]: 'Jitter',
@@ -29,6 +31,7 @@ export const UNIT_LABELS = {
     percent: '%',
     milliseconds: 'ms',
     bytes_per_second: 'B/s',
+    boolean: 'status',
 };
 // Color for each metric (consistent across charts, cards, tables)
 export const METRIC_COLORS = {
@@ -37,6 +40,7 @@ export const METRIC_COLORS = {
     [METRIC_IDS.DISK_USED_PCT]: '#F5A524',
     [METRIC_IDS.NET_RX]: '#38BDF8',
     [METRIC_IDS.NET_TX]: '#2DD4BF',
+    [METRIC_IDS.NET_INTERFACE_UP]: '#22C55E',
     [METRIC_IDS.PROBE_LATENCY]: '#EC4899',
     [METRIC_IDS.PROBE_LOSS]: '#FBBF24',
     [METRIC_IDS.PROBE_JITTER]: '#2DD4BF',

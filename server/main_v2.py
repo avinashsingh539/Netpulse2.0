@@ -5,16 +5,18 @@ Uses netpulse2.db with WAL mode and foreign keys.
 """
 
 import asyncio
+import ipaddress
 import os
 import secrets
 import time
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import (
+    Body,
     Depends,
     FastAPI,
     Header,
@@ -54,6 +56,7 @@ from server.auth import (
     authenticate_dashboard,
     require_dashboard_token,
     active_session_count,
+    SESSION_TTL_SECONDS,
     validate_device_credential,
     generate_device_credential,
     generate_enrollment_token,
@@ -84,6 +87,7 @@ from server.alert_engine import (
     AlertEngine, seed_default_rules, append_event, record_host_event,
     open_event_based_alert,
 )
+from server.subnet_discovery import ipv4_associations
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # Retention policy (days)
@@ -242,49 +246,276 @@ async def fleet_summary(db=Depends(get_db)) -> FleetSummary:
 # Subnets
 # ---------------------------------------------------------------------------
 
-@app.get("/api/v2/subnets", response_model=list[Subnet])
-async def list_subnets(db=Depends(get_db)) -> list[Subnet]:
-    cursor = await db.execute("SELECT id, name, cidr, description, created_at, updated_at FROM subnets ORDER BY name")
+def _subnet_row_to_dict(row: Any) -> dict:
+    """Convert a subnets row (with possible None new columns) to a Subnet-compatible dict."""
+    keys = [
+        "id", "name", "cidr", "description", "discovery_source", "gateway",
+        "discovered_at", "last_discovered_at", "created_at", "updated_at",
+    ]
+    d = dict(zip(keys, row)) if not hasattr(row, "keys") else dict(row)
+    # Ensure required Subnet fields exist (for pre-migration rows)
+    d.setdefault("discovery_source", "manual")
+    d.setdefault("gateway", None)
+    d.setdefault("discovered_at", None)
+    d.setdefault("last_discovered_at", None)
+    return d
+
+
+async def _subnet_health_summary(
+    db: Any,
+    subnet_id: str,
+    interfaces: list[dict[str, Any]],
+) -> dict[str, Any]:
+    now_ms = int(time.time() * 1000)
+    window_from = now_ms - 60 * 60 * 1000
+    interface_ips: dict[tuple[str, str], set[str]] = {}
+    host_cursor = await db.execute(
+        "SELECT host_id FROM hosts WHERE subnet_id=? UNION "
+        "SELECT host_id FROM subnet_interfaces WHERE subnet_id=?",
+        (subnet_id, subnet_id),
+    )
+    host_ids = {row["host_id"] for row in await host_cursor.fetchall()}
+    for interface in interfaces:
+        host_id = interface["host_id"]
+        interface_name = interface["interface_name"]
+        host_ids.add(host_id)
+        interface_ips.setdefault((host_id, interface_name), set()).add(interface["ip_address"])
+
+    interface_metrics: dict[tuple[str, str, str], dict[str, Any]] = {}
+    host_metrics: dict[tuple[str, str], dict[str, Any]] = {}
+    gateway_targets: set[str] = set()
+    metric_ids = (
+        "net.interface_up", "probe.gateway", "probe.latency",
+        "probe.jitter", "probe.loss", "probe.dns", "internet.check",
+    )
+    metric_placeholders = ",".join("?" for _ in metric_ids)
+    cursor = await db.execute(
+        "SELECT host_id, metric_id, value, dimensions, timestamp FROM metrics "
+        f"WHERE metric_id IN ({metric_placeholders}) AND timestamp>=? AND timestamp<=? "
+        "AND host_id IN (SELECT host_id FROM subnet_interfaces WHERE subnet_id=? "
+        "UNION SELECT host_id FROM hosts WHERE subnet_id=?) "
+        "ORDER BY timestamp DESC, id DESC",
+        (*metric_ids, window_from, now_ms, subnet_id, subnet_id),
+    )
+    import json
+    measured_times: list[int] = []
+    for row in await cursor.fetchall():
+        try:
+            dimensions = json.loads(row["dimensions"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            dimensions = {}
+        if not isinstance(dimensions, dict):
+            dimensions = {}
+        measurement = {
+            "value": row["value"],
+            "timestamp": row["timestamp"],
+            "dimensions": dimensions,
+        }
+        metric_id = row["metric_id"]
+        host_id = row["host_id"]
+        if metric_id in {"probe.dns", "internet.check"}:
+            host_metrics.setdefault((host_id, metric_id), measurement)
+            measured_times.append(row["timestamp"])
+            continue
+
+        interface_name = dimensions.get("interface")
+        if interface_name is None and dimensions.get("interface_ip"):
+            matches = [
+                name for (member_host, name), addresses in interface_ips.items()
+                if member_host == host_id and dimensions["interface_ip"] in addresses
+            ]
+            interface_name = matches[0] if len(matches) == 1 else None
+        if interface_name and (host_id, interface_name) in interface_ips:
+            interface_metrics.setdefault((host_id, interface_name, metric_id), measurement)
+            if metric_id == "probe.gateway" and dimensions.get("target"):
+                gateway_targets.add(dimensions["target"])
+            measured_times.append(row["timestamp"])
+
+    link_counts = {"up": 0, "down": 0, "not measured": 0}
+    gateway_counts = {"reply": 0, "no reply": 0, "not measured": 0}
+    for host_id, interface_name in interface_ips:
+        link = interface_metrics.get((host_id, interface_name, "net.interface_up"))
+        if link is None:
+            link_counts["not measured"] += 1
+        elif link["value"] > 0:
+            link_counts["up"] += 1
+        else:
+            link_counts["down"] += 1
+        gateway = interface_metrics.get((host_id, interface_name, "probe.gateway"))
+        if gateway is None:
+            gateway_counts["not measured"] += 1
+        elif gateway["value"] > 0:
+            gateway_counts["reply"] += 1
+        else:
+            gateway_counts["no reply"] += 1
+
+    dns_counts = {"resolved": 0, "failed": 0, "not measured": 0}
+    internet_counts = {"connected": 0, "failed": 0, "not measured": 0}
+    for host_id in host_ids:
+        dns = host_metrics.get((host_id, "probe.dns"))
+        if dns is None:
+            dns_counts["not measured"] += 1
+        elif dns["value"] > 0:
+            dns_counts["resolved"] += 1
+        else:
+            dns_counts["failed"] += 1
+        internet = host_metrics.get((host_id, "internet.check"))
+        if internet is None:
+            internet_counts["not measured"] += 1
+        elif internet["value"] > 0:
+            internet_counts["connected"] += 1
+        else:
+            internet_counts["failed"] += 1
+
+    if not measured_times:
+        return {
+            "status": "unavailable",
+            "measured_at": None,
+            "detail": "Network health measurements have not been collected for this subnet in the last hour.",
+            "known_gateways": sorted(gateway_targets),
+        }
+    return {
+        "status": "measured",
+        "measured_at": max(measured_times),
+        "known_gateways": sorted(gateway_targets),
+        "detail": (
+            "Last hour evidence — interface link up/down/not measured: "
+            f"{link_counts['up']}/{link_counts['down']}/{link_counts['not measured']}; "
+            "gateway ICMP reply/no reply/not measured: "
+            f"{gateway_counts['reply']}/{gateway_counts['no reply']}/{gateway_counts['not measured']}; "
+            "DNS resolved/failed/not measured: "
+            f"{dns_counts['resolved']}/{dns_counts['failed']}/{dns_counts['not measured']}; "
+            "Internet TCP connected/failed/not measured: "
+            f"{internet_counts['connected']}/{internet_counts['failed']}/{internet_counts['not measured']}."
+        ),
+    }
+
+
+async def _subnet_inventory(db: Any, row: Any, *, include_hosts: bool) -> dict[str, Any]:
+    subnet = _subnet_row_to_dict(row)
+    hosts_cursor = await db.execute(
+        "SELECT DISTINCT h.host_id, h.hostname, h.status, h.last_ip, h.last_seen, "
+        "COALESCE((SELECT si.ip_address FROM subnet_interfaces si "
+        "WHERE si.subnet_id=? AND si.host_id=h.host_id "
+        "ORDER BY si.interface_name, si.ip_address LIMIT 1), h.last_ip) AS subnet_ip "
+        "FROM hosts h WHERE h.subnet_id=? OR EXISTS ("
+        "SELECT 1 FROM subnet_interfaces si WHERE si.subnet_id=? AND si.host_id=h.host_id) "
+        "ORDER BY h.hostname",
+        (subnet["id"], subnet["id"], subnet["id"]),
+    )
+    hosts = []
+    for host_row in await hosts_cursor.fetchall():
+        host = dict(host_row)
+        host["status"] = effective_host_status(host["last_seen"])
+        host["last_ip"] = host.pop("subnet_ip")
+        hosts.append(host)
+
+    statuses = [host["status"] for host in hosts]
+    subnet["host_count"] = len(hosts)
+    subnet["online_count"] = statuses.count("online")
+    subnet["stale_count"] = statuses.count("stale")
+    subnet["offline_count"] = statuses.count("offline")
+    subnet["unknown_count"] = statuses.count("unknown")
+
+    interfaces_cursor = await db.execute(
+        "SELECT si.host_id, h.hostname, si.interface_name, i.interface_type, "
+        "i.adapter_class, i.is_virtual, si.ip_address, si.discovered_at "
+        "FROM subnet_interfaces si LEFT JOIN hosts h ON h.host_id=si.host_id "
+        "LEFT JOIN interface_inventory i ON i.id=(SELECT latest.id FROM interface_inventory latest "
+        "WHERE latest.host_id=si.host_id AND latest.interface_name=si.interface_name "
+        "ORDER BY latest.updated_at DESC, latest.id DESC LIMIT 1) "
+        "WHERE si.subnet_id=? ORDER BY si.host_id, si.interface_name, si.ip_address",
+        (subnet["id"],),
+    )
+    subnet["interfaces"] = [dict(item) for item in await interfaces_cursor.fetchall()]
+    subnet["health_summary"] = await _subnet_health_summary(
+        db, subnet["id"], subnet["interfaces"],
+    )
+    known_gateways = set(subnet["health_summary"]["known_gateways"])
+    if subnet["gateway"]:
+        known_gateways.add(subnet["gateway"])
+    subnet["known_gateways"] = sorted(known_gateways)
+    if subnet["gateway"] is None and len(known_gateways) == 1:
+        subnet["gateway"] = next(iter(known_gateways))
+    if include_hosts:
+        subnet["hosts"] = hosts
+    return subnet
+
+
+@app.get("/api/v2/subnets", response_model=list[dict])
+async def list_subnets(db=Depends(get_db)) -> list[dict]:
+    cursor = await db.execute(
+        "SELECT id, name, cidr, description, discovery_source, gateway, discovered_at, last_discovered_at, "
+        "created_at, updated_at FROM subnets ORDER BY name"
+    )
     rows = await cursor.fetchall()
-    return [Subnet(**dict(row)) for row in rows]
+    return [await _subnet_inventory(db, row, include_hosts=True) for row in rows]
 
 
-@app.get("/api/v2/subnets/{subnet_id}", response_model=Subnet)
+@app.get("/api/v2/subnets/{subnet_id}", response_model=dict)
 async def get_subnet(
     subnet_id: str = PathParam(..., description="Subnet ID"),
     db=Depends(get_db),
-) -> Subnet:
+) -> dict:
     cursor = await db.execute(
-        "SELECT id, name, cidr, description, created_at, updated_at FROM subnets WHERE id=?",
+        "SELECT id, name, cidr, description, discovery_source, gateway, discovered_at, last_discovered_at, "
+        "created_at, updated_at FROM subnets WHERE id=?",
         (subnet_id,),
     )
     row = await cursor.fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Subnet not found")
-    return Subnet(**dict(row))
+    return await _subnet_inventory(db, row, include_hosts=True)
 
 
-@app.post("/api/v2/subnets", response_model=Subnet, status_code=status.HTTP_201_CREATED)
+@app.post("/api/v2/subnets", response_model=dict, status_code=status.HTTP_201_CREATED)
 async def create_subnet(
     subnet: SubnetCreate,
+    x_dashboard_token: str | None = Header(default=None),
     db=Depends(get_db),
-) -> Subnet:
+) -> dict:
+    require_dashboard_token(x_dashboard_token)
+    import ipaddress
+    import sqlite3
+
+    try:
+        network = ipaddress.ip_network(subnet.cidr, strict=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Subnet CIDR is invalid") from exc
+    if not isinstance(network, ipaddress.IPv4Network):
+        raise HTTPException(status_code=422, detail="Only IPv4 subnet CIDRs are supported")
     now_ms = int(time.time() * 1000)
     try:
         await db.execute(
-            "INSERT INTO subnets(id, name, cidr, description, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (subnet.id, subnet.name, subnet.cidr, subnet.description, now_ms, now_ms),
+            "INSERT INTO subnets(id, name, cidr, description, discovery_source, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, 'manual', ?, ?)",
+            (subnet.id, subnet.name, str(network), subnet.description, now_ms, now_ms),
         )
-        await db.commit()
-    except Exception:
-        raise HTTPException(status_code=409, detail="Subnet already exists or invalid CIDR")
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=409, detail="Subnet ID or CIDR already exists") from exc
+    await append_event(
+        db,
+        event_type="subnet.created",
+        summary=f"Subnet {network} configured",
+        source="dashboard",
+        actor="dashboard",
+        detail={"subnet_id": subnet.id, "cidr": str(network)},
+        timestamp=now_ms,
+    )
+    await db.commit()
     cursor = await db.execute(
-        "SELECT id, name, cidr, description, created_at, updated_at FROM subnets WHERE id=?",
+        "SELECT id, name, cidr, description, discovery_source, gateway, discovered_at, last_discovered_at, "
+        "created_at, updated_at FROM subnets WHERE id=?",
         (subnet.id,),
     )
     row = await cursor.fetchone()
-    return Subnet(**dict(row))
+    d = _subnet_row_to_dict(row)
+    d["host_count"] = 0
+    d["online_count"] = 0
+    d["stale_count"] = 0
+    d["offline_count"] = 0
+    d["interfaces"] = []
+    return d
 
 
 # ---------------------------------------------------------------------------
@@ -701,6 +932,200 @@ async def get_host_metrics(
     return MetricListResponse(host_id=host_id, metric_id=metric_id or "", points=points)
 
 
+@app.get("/api/v2/network-health")
+async def get_network_health(
+    host_id: str | None = Query(default=None),
+    interface_name: str | None = Query(default=None, min_length=1, max_length=256),
+    subnet_id: str | None = Query(default=None),
+    from_ts: int | None = Query(default=None, alias="from"),
+    to_ts: int | None = Query(default=None, alias="to"),
+    limit: int = Query(default=5000, ge=1, le=50000),
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Return real interface inventory and the latest measurements in a time window."""
+    require_dashboard_token(x_dashboard_token)
+    now_ms = int(time.time() * 1000)
+    window_from = from_ts if from_ts is not None else now_ms - 60 * 60 * 1000
+    window_to = to_ts if to_ts is not None else now_ms
+    if window_from > window_to:
+        raise HTTPException(status_code=400, detail="from must be <= to")
+
+    if subnet_id:
+        subnet_cursor = await db.execute("SELECT id FROM subnets WHERE id=?", (subnet_id,))
+        if await subnet_cursor.fetchone() is None:
+            raise HTTPException(status_code=404, detail="Subnet not found")
+
+    host_sql = "SELECT host_id, hostname, status FROM hosts"
+    host_params: tuple[Any, ...] = ()
+    if host_id:
+        host_sql += " WHERE host_id=?"
+        host_params = (host_id,)
+    host_sql += " ORDER BY hostname, host_id"
+    host_cursor = await db.execute(host_sql, host_params)
+    host_rows = await host_cursor.fetchall()
+    if host_id and not host_rows:
+        raise HTTPException(status_code=404, detail="Host not found")
+    host_map = {row["host_id"]: dict(row) for row in host_rows}
+    host_ids = list(host_map)
+
+    interfaces: list[dict[str, Any]] = []
+    if host_ids:
+        host_placeholders = ",".join("?" for _ in host_ids)
+        interface_where = [
+            f"i.host_id IN ({host_placeholders})",
+            "i.id=(SELECT latest.id FROM interface_inventory latest "
+            "WHERE latest.host_id=i.host_id AND latest.interface_name=i.interface_name "
+            "ORDER BY latest.updated_at DESC, latest.id DESC LIMIT 1)",
+        ]
+        interface_params: list[Any] = list(host_ids)
+        if interface_name:
+            interface_where.append("i.interface_name=?")
+            interface_params.append(interface_name)
+        if subnet_id:
+            interface_where.append(
+                "EXISTS (SELECT 1 FROM subnet_interfaces si WHERE si.host_id=i.host_id "
+                "AND si.interface_name=i.interface_name AND si.subnet_id=?)"
+            )
+            interface_params.append(subnet_id)
+        interface_cursor = await db.execute(
+            "SELECT i.host_id, h.hostname, h.status AS host_status, i.interface_name, "
+            "i.interface_type, i.adapter_class, i.ip_addresses, i.prefix_lengths, "
+            "i.netmasks, i.updated_at FROM interface_inventory i "
+            "JOIN hosts h ON h.host_id=i.host_id WHERE "
+            + " AND ".join(interface_where)
+            + " ORDER BY h.hostname, i.interface_name",
+            tuple(interface_params),
+        )
+        interface_rows = await interface_cursor.fetchall()
+
+        interface_host_ids = {row["host_id"] for row in interface_rows}
+        if subnet_id or interface_name:
+            host_ids_for_probes = sorted(interface_host_ids)
+        else:
+            host_ids_for_probes = host_ids
+
+        memberships_by_interface: dict[tuple[str, str, str], list[dict[str, str]]] = {}
+        if interface_host_ids:
+            membership_placeholders = ",".join("?" for _ in interface_host_ids)
+            membership_params: list[Any] = sorted(interface_host_ids)
+            membership_sql = (
+                "SELECT si.host_id, si.interface_name, si.ip_address, s.id AS subnet_id, "
+                "s.cidr, s.name FROM subnet_interfaces si JOIN subnets s ON s.id=si.subnet_id "
+                f"WHERE si.host_id IN ({membership_placeholders})"
+            )
+            if subnet_id:
+                membership_sql += " AND s.id=?"
+                membership_params.append(subnet_id)
+            membership_cursor = await db.execute(membership_sql, tuple(membership_params))
+            for membership in await membership_cursor.fetchall():
+                key = (
+                    membership["host_id"],
+                    membership["interface_name"],
+                    membership["ip_address"],
+                )
+                memberships_by_interface.setdefault(key, []).append({
+                    "subnet_id": membership["subnet_id"],
+                    "cidr": membership["cidr"],
+                    "name": membership["name"],
+                })
+
+        import json
+        interface_index: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in interface_rows:
+            try:
+                ip_addresses = json.loads(row["ip_addresses"] or "[]")
+                prefixes = json.loads(row["prefix_lengths"] or "[]")
+                netmasks = json.loads(row["netmasks"] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                ip_addresses, prefixes, netmasks = [], [], []
+            associations: list[dict[str, Any]] = []
+            for evidence in ipv4_associations(ip_addresses, prefixes, netmasks):
+                memberships = memberships_by_interface.get((
+                    row["host_id"], row["interface_name"], evidence["ip_address"],
+                ), [])
+                if memberships:
+                    associations.extend({**evidence, **membership} for membership in memberships)
+                else:
+                    associations.append(evidence)
+            item = {
+                "host_id": row["host_id"],
+                "hostname": row["hostname"],
+                "host_status": row["host_status"],
+                "interface_name": row["interface_name"],
+                "interface_type": row["interface_type"],
+                "adapter_class": row["adapter_class"],
+                "ip_addresses": ip_addresses,
+                "associations": associations,
+                "updated_at": row["updated_at"],
+                "measurements": {},
+            }
+            interfaces.append(item)
+            interface_index[(row["host_id"], row["interface_name"])] = item
+    else:
+        host_ids_for_probes = []
+        interface_index = {}
+
+    host_probes = {
+        host_id_value: {
+            "host_id": host_id_value,
+            "hostname": host_map[host_id_value]["hostname"],
+            "measurements": {},
+        }
+        for host_id_value in host_ids_for_probes
+    }
+
+    measurement_ids = (
+        "net.interface_up", "net.rx", "net.tx", "probe.gateway",
+        "probe.latency", "probe.jitter", "probe.loss", "probe.dns", "internet.check",
+    )
+    if host_ids_for_probes:
+        host_placeholders = ",".join("?" for _ in host_ids_for_probes)
+        metric_placeholders = ",".join("?" for _ in measurement_ids)
+        metric_cursor = await db.execute(
+            "SELECT id, host_id, metric_id, value, unit, dimensions, timestamp FROM metrics "
+            f"WHERE host_id IN ({host_placeholders}) AND metric_id IN ({metric_placeholders}) "
+            "AND timestamp>=? AND timestamp<=? ORDER BY timestamp DESC, id DESC LIMIT ?",
+            (*host_ids_for_probes, *measurement_ids, window_from, window_to, limit),
+        )
+        for metric in await metric_cursor.fetchall():
+            try:
+                dimensions = json.loads(metric["dimensions"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                dimensions = {}
+            measurement = {
+                "value": metric["value"],
+                "unit": metric["unit"],
+                "timestamp": metric["timestamp"],
+                "dimensions": dimensions,
+            }
+            interface_key = dimensions.get("interface")
+            interface_ip = dimensions.get("interface_ip")
+            candidate = interface_index.get((metric["host_id"], interface_key)) if interface_key else None
+            if candidate is None and interface_ip:
+                candidate = next(
+                    (
+                        item for item in interfaces
+                        if item["host_id"] == metric["host_id"]
+                        and interface_ip in item["ip_addresses"]
+                    ),
+                    None,
+                )
+            target = (
+                candidate["measurements"]
+                if candidate is not None
+                else host_probes[metric["host_id"]]["measurements"]
+            )
+            target.setdefault(metric["metric_id"], measurement)
+
+    return {
+        "window_from": window_from,
+        "window_to": window_to,
+        "interfaces": interfaces,
+        "host_probes": list(host_probes.values()),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Canonical Metrics Ingestion (/api/v2/metrics)
 # ---------------------------------------------------------------------------
@@ -991,8 +1416,12 @@ class InterfaceCreate(BaseModel):
     host_id: str
     interface_name: str
     interface_type: str
+    adapter_class: str = "unknown"
     mac_address: str | None = None
     ip_addresses: list[str] | None = None
+    # Phase 2: prefix lengths and netmasks for CIDR calculation
+    prefix_lengths: list[int | None] | None = None
+    netmasks: list[str | None] | None = None
     mtu: int | None = None
     is_virtual: bool = False
 
@@ -1009,13 +1438,194 @@ class DiskPartitionCreate(BaseModel):
     read_only: bool = False
 
 
+async def _sync_interface_subnets(
+    db: Any,
+    *,
+    host_id: str,
+    interface_name: str,
+    ip_addresses: list[str],
+    prefix_lengths: list[int | None],
+    netmasks: list[str | None],
+    now_ms: int,
+    actor: str,
+) -> dict[str, Any]:
+    """Reconcile memberships from the latest interface evidence, without guessing."""
+    cursor = await db.execute(
+        "SELECT is_virtual, subnet_discovery_enabled FROM interface_inventory "
+        "WHERE host_id=? AND interface_name=? ORDER BY updated_at DESC, id DESC LIMIT 1",
+        (host_id, interface_name),
+    )
+    adapter = await cursor.fetchone()
+    if adapter is None:
+        return {"new_cidrs": [], "associations": []}
+
+    virtual = bool(adapter["is_virtual"])
+    override = adapter["subnet_discovery_enabled"]
+    enabled = bool(override) if override is not None else not virtual
+    evidence = ipv4_associations(ip_addresses, prefix_lengths, netmasks)
+    eligible = [item for item in evidence if item["status"] == "eligible"]
+
+    old_cursor = await db.execute(
+        "SELECT si.id, si.subnet_id, si.ip_address, s.cidr FROM subnet_interfaces si "
+        "JOIN subnets s ON s.id=si.subnet_id "
+        "WHERE si.host_id=? AND si.interface_name=? ORDER BY s.cidr, si.ip_address",
+        (host_id, interface_name),
+    )
+    previous_rows = await old_cursor.fetchall()
+    previous = {(row["ip_address"], row["cidr"]) for row in previous_rows}
+
+    new_cidrs: set[str] = set()
+    desired: set[tuple[str, str, str]] = set()
+    if enabled:
+        processed: set[tuple[str, str]] = set()
+        for association in eligible:
+            cidr = association["cidr"]
+            address = association["ip_address"]
+            if (address, cidr) in processed:
+                continue
+            processed.add((address, cidr))
+
+            manual_cursor = await db.execute(
+                "SELECT si.subnet_id, s.cidr FROM subnet_interfaces si "
+                "JOIN subnets s ON s.id=si.subnet_id "
+                "WHERE si.host_id=? AND si.interface_name=? AND si.ip_address=? "
+                "AND s.discovery_source='manual'",
+                (host_id, interface_name, address),
+            )
+            manual_memberships = await manual_cursor.fetchall()
+            retained_manual = False
+            for membership in manual_memberships:
+                try:
+                    manual_network = ipaddress.ip_network(membership["cidr"], strict=False)
+                    if ipaddress.ip_address(address) not in manual_network:
+                        continue
+                except ValueError:
+                    continue
+                desired.add((membership["subnet_id"], address, membership["cidr"]))
+                await db.execute(
+                    "UPDATE subnets SET last_discovered_at=?, updated_at=? WHERE id=?",
+                    (now_ms, now_ms, membership["subnet_id"]),
+                )
+                retained_manual = True
+            if retained_manual:
+                continue
+
+            subnet_id = f"auto-{cidr.replace('/', '-').replace('.', '-')}"
+            existing_cursor = await db.execute(
+                "SELECT id, discovery_source FROM subnets WHERE cidr=?", (cidr,)
+            )
+            subnet = await existing_cursor.fetchone()
+            if subnet is None:
+                await db.execute(
+                    "INSERT INTO subnets(id, name, cidr, description, discovery_source, "
+                    "discovered_at, last_discovered_at, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, 'auto', ?, ?, ?, ?)",
+                    (
+                        subnet_id, f"Auto {cidr}", cidr,
+                        f"Auto-discovered from {host_id}/{interface_name}",
+                        now_ms, now_ms, now_ms, now_ms,
+                    ),
+                )
+                actual_id = subnet_id
+                new_cidrs.add(cidr)
+                await append_event(
+                    db,
+                    event_type="subnet.discovered",
+                    summary=f"Subnet {cidr} discovered from {interface_name}",
+                    host_id=host_id,
+                    source=actor,
+                    actor=actor,
+                    detail={"cidr": cidr, "interface_name": interface_name},
+                    timestamp=now_ms,
+                )
+            else:
+                actual_id = subnet["id"]
+                await db.execute(
+                    "UPDATE subnets SET discovered_at=COALESCE(discovered_at, ?), "
+                    "last_discovered_at=?, updated_at=? WHERE id=?",
+                    (now_ms, now_ms, now_ms, actual_id),
+                )
+            await db.execute(
+                "INSERT INTO subnet_interfaces "
+                "(subnet_id, host_id, interface_name, ip_address, discovered_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(subnet_id, host_id, interface_name, ip_address) "
+                "DO UPDATE SET discovered_at=excluded.discovered_at",
+                (actual_id, host_id, interface_name, address, now_ms),
+            )
+            desired.add((actual_id, address, cidr))
+
+    for row in previous_rows:
+        if (row["subnet_id"], row["ip_address"], row["cidr"]) not in desired:
+            await db.execute("DELETE FROM subnet_interfaces WHERE id=?", (row["id"],))
+
+    current_cursor = await db.execute(
+        "SELECT si.ip_address, s.cidr FROM subnet_interfaces si "
+        "JOIN subnets s ON s.id=si.subnet_id "
+        "WHERE si.host_id=? AND si.interface_name=? ORDER BY s.cidr, si.ip_address",
+        (host_id, interface_name),
+    )
+    current_rows = await current_cursor.fetchall()
+    current = {(row["ip_address"], row["cidr"]) for row in current_rows}
+    if previous != current:
+        await append_event(
+            db,
+            event_type="subnet.membership.changed",
+            summary=f"Subnet membership changed for {interface_name}",
+            host_id=host_id,
+            source=actor,
+            actor=actor,
+            detail={
+                "interface_name": interface_name,
+                "previous": [{"ip_address": ip, "cidr": cidr} for ip, cidr in sorted(previous)],
+                "current": [{"ip_address": ip, "cidr": cidr} for ip, cidr in sorted(current)],
+            },
+            timestamp=now_ms,
+        )
+
+    host_cursor = await db.execute(
+        "SELECT subnet_id FROM hosts WHERE host_id=?", (host_id,)
+    )
+    host = await host_cursor.fetchone()
+    if host is not None:
+        current_subnet_id = host["subnet_id"]
+        current_source = None
+        if current_subnet_id:
+            source_cursor = await db.execute(
+                "SELECT discovery_source FROM subnets WHERE id=?", (current_subnet_id,)
+            )
+            source_row = await source_cursor.fetchone()
+            current_source = source_row["discovery_source"] if source_row else None
+        if current_subnet_id is None or current_source == "auto" or current_source is None:
+            replacement = await db.execute(
+                "SELECT si.subnet_id FROM subnet_interfaces si "
+                "JOIN subnets s ON s.id=si.subnet_id WHERE si.host_id=? "
+                "ORDER BY s.cidr, si.interface_name, si.ip_address LIMIT 1",
+                (host_id,),
+            )
+            row = await replacement.fetchone()
+            next_subnet_id = row["subnet_id"] if row else None
+            if next_subnet_id != current_subnet_id:
+                await db.execute(
+                    "UPDATE hosts SET subnet_id=?, updated_at=? WHERE host_id=?",
+                    (next_subnet_id, now_ms, host_id),
+                )
+
+    return {
+        "new_cidrs": sorted(new_cidrs),
+        "associations": evidence,
+        "membership_count": len(current),
+    }
+
+
 @app.post("/api/v2/interface", status_code=status.HTTP_201_CREATED)
 async def upsert_interface(
     interface: InterfaceCreate,
     x_agent_token: str | None = Header(default=None),
     db=Depends(get_db),
 ) -> dict[str, Any]:
-    """Upsert a network interface without creating a new row each poll."""
+    """Upsert a network interface. Phase 2: also stores prefix/netmask data
+    and triggers automatic subnet discovery from real interface addresses."""
     if not x_agent_token:
         raise HTTPException(status_code=401, detail="agent authentication required")
 
@@ -1027,6 +1637,8 @@ async def upsert_interface(
     import ipaddress
     ip_addresses = interface.ip_addresses or []
     ip_addresses_json = json.dumps(ip_addresses)
+    prefix_lengths_json = json.dumps(interface.prefix_lengths or [None] * len(ip_addresses))
+    netmasks_json = json.dumps(interface.netmasks or [None] * len(ip_addresses))
     now_ms = int(time.time() * 1000)
 
     cursor = await db.execute(
@@ -1038,24 +1650,29 @@ async def upsert_interface(
     if existing:
         await db.execute(
             "UPDATE interface_inventory SET interface_type=?, mac_address=?, ip_addresses=?, "
-            "mtu=?, is_virtual=?, updated_at=? WHERE id=?",
+            "prefix_lengths=?, netmasks=?, adapter_class=?, mtu=?, is_virtual=?, updated_at=? WHERE id=?",
             (interface.interface_type, interface.mac_address, ip_addresses_json,
-             interface.mtu, 1 if interface.is_virtual else 0, now_ms, existing[0]),
+             prefix_lengths_json, netmasks_json,
+             interface.adapter_class, interface.mtu,
+             1 if interface.is_virtual else 0, now_ms, existing[0]),
         )
     else:
         await db.execute(
             "INSERT INTO interface_inventory "
-            "(host_id, interface_name, interface_type, mac_address, ip_addresses, mtu, is_virtual, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "(host_id, interface_name, interface_type, mac_address, ip_addresses, "
+            "prefix_lengths, netmasks, adapter_class, mtu, is_virtual, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (interface.host_id, interface.interface_name, interface.interface_type,
-             interface.mac_address, ip_addresses_json, interface.mtu,
+             interface.mac_address, ip_addresses_json,
+             prefix_lengths_json, netmasks_json,
+             interface.adapter_class, interface.mtu,
              1 if interface.is_virtual else 0, now_ms, now_ms),
         )
 
     # Keep a useful host-level IP for fleet/host tables. Ignore loopback,
     # link-local, unspecified, and virtual-adapter addresses.
+    preferred_ip = None
     if not interface.is_virtual:
-        preferred_ip = None
         for candidate in ip_addresses:
             try:
                 parsed = ipaddress.ip_address(candidate)
@@ -1070,6 +1687,16 @@ async def upsert_interface(
                 (preferred_ip, now_ms, interface.host_id),
             )
 
+    await _sync_interface_subnets(
+        db,
+        host_id=interface.host_id,
+        interface_name=interface.interface_name,
+        ip_addresses=ip_addresses,
+        prefix_lengths=interface.prefix_lengths or [],
+        netmasks=interface.netmasks or [],
+        now_ms=now_ms,
+        actor="agent",
+    )
     await db.commit()
     return {"accepted": "true", "host_id": interface.host_id, "interface": interface.interface_name}
 
@@ -2238,3 +2865,1983 @@ async def get_windows_event_checkpoints(
     ]
 
 
+
+
+# =============================================================================
+# Phase 2 API Endpoints
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Subnet discovery trigger and manual subnet update
+# ---------------------------------------------------------------------------
+
+@app.post("/api/v2/subnets/discover", status_code=status.HTTP_200_OK)
+async def trigger_subnet_discovery(
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Trigger subnet auto-discovery from existing interface inventory.
+
+    Re-processes all stored interface records and upserts subnet records
+    where prefix information is available. Safe to call multiple times.
+    """
+    require_dashboard_token(x_dashboard_token)
+    import json
+
+    now_ms = int(time.time() * 1000)
+    discovered: set[str] = set()
+    processed_interfaces = 0
+    processed_memberships = 0
+
+    cursor = await db.execute(
+        "SELECT current.host_id, current.interface_name, current.ip_addresses, "
+        "current.prefix_lengths, current.netmasks FROM interface_inventory current "
+        "WHERE current.id=(SELECT latest.id FROM interface_inventory latest "
+        "WHERE latest.host_id=current.host_id AND latest.interface_name=current.interface_name "
+        "ORDER BY latest.updated_at DESC, latest.id DESC LIMIT 1) "
+        "ORDER BY current.host_id, current.interface_name"
+    )
+    rows = await cursor.fetchall()
+
+    for row in rows:
+        ip_addresses = json.loads(row["ip_addresses"] or "[]")
+        prefix_lengths = json.loads(row["prefix_lengths"] or "[]")
+        netmasks = json.loads(row["netmasks"] or "[]")
+        result = await _sync_interface_subnets(
+            db,
+            host_id=row["host_id"],
+            interface_name=row["interface_name"],
+            ip_addresses=ip_addresses,
+            prefix_lengths=prefix_lengths,
+            netmasks=netmasks,
+            now_ms=now_ms,
+            actor="dashboard",
+        )
+        discovered.update(result["new_cidrs"])
+        processed_interfaces += 1
+        processed_memberships += result["membership_count"]
+
+    await db.commit()
+    return {
+        "discovered": len(discovered),
+        "updated": processed_memberships,
+        "new_cidrs": sorted(discovered),
+        "interfaces_processed": processed_interfaces,
+    }
+
+
+@app.get("/api/v2/subnet-interfaces", response_model=list[dict])
+async def list_subnet_interfaces(
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> list[dict[str, Any]]:
+    require_dashboard_token(x_dashboard_token)
+    import json
+
+    cursor = await db.execute(
+        "SELECT i.host_id, h.hostname, i.interface_name, i.interface_type, "
+        "i.adapter_class, i.is_virtual, i.ip_addresses, i.prefix_lengths, i.netmasks, "
+        "i.subnet_discovery_enabled, i.updated_at FROM interface_inventory i "
+        "LEFT JOIN hosts h ON h.host_id=i.host_id WHERE i.id=("
+        "SELECT latest.id FROM interface_inventory latest "
+        "WHERE latest.host_id=i.host_id AND latest.interface_name=i.interface_name "
+        "ORDER BY latest.updated_at DESC, latest.id DESC LIMIT 1) "
+        "ORDER BY h.hostname, i.interface_name"
+    )
+    rows = await cursor.fetchall()
+    membership_cursor = await db.execute(
+        "SELECT si.host_id, si.interface_name, si.ip_address, s.id AS subnet_id, s.cidr, s.name "
+        "FROM subnet_interfaces si JOIN subnets s ON s.id=si.subnet_id"
+    )
+    memberships = {
+        (row["host_id"], row["interface_name"], row["ip_address"]): {
+            "subnet_id": row["subnet_id"],
+            "cidr": row["cidr"],
+            "name": row["name"],
+        }
+        for row in await membership_cursor.fetchall()
+    }
+
+    interfaces = []
+    for row in rows:
+        ip_addresses = json.loads(row["ip_addresses"] or "[]")
+        prefixes = json.loads(row["prefix_lengths"] or "[]")
+        netmasks = json.loads(row["netmasks"] or "[]")
+        is_virtual = bool(row["is_virtual"])
+        override = row["subnet_discovery_enabled"]
+        enabled = bool(override) if override is not None else not is_virtual
+        associations = ipv4_associations(ip_addresses, prefixes, netmasks)
+        for association in associations:
+            membership = memberships.get((
+                row["host_id"], row["interface_name"], association["ip_address"],
+            ))
+            if membership:
+                association.update(membership)
+                association["status"] = "associated"
+            elif association["status"] == "eligible":
+                association["status"] = "unknown" if enabled else "excluded"
+        interfaces.append({
+            "host_id": row["host_id"],
+            "hostname": row["hostname"],
+            "interface_name": row["interface_name"],
+            "interface_type": row["interface_type"],
+            "adapter_class": row["adapter_class"],
+            "is_virtual": is_virtual,
+            "subnet_discovery_enabled": enabled,
+            "ip_addresses": ip_addresses,
+            "associations": associations,
+            "updated_at": row["updated_at"],
+        })
+    return interfaces
+
+
+class InterfaceSubnetPolicy(BaseModel):
+    host_id: str
+    interface_name: str
+    enabled: bool
+
+
+@app.patch("/api/v2/interfaces/subnet-discovery", status_code=status.HTTP_200_OK)
+async def update_interface_subnet_policy(
+    policy: InterfaceSubnetPolicy,
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    require_dashboard_token(x_dashboard_token)
+    import json
+
+    cursor = await db.execute(
+        "SELECT id, ip_addresses, prefix_lengths, netmasks FROM interface_inventory "
+        "WHERE host_id=? AND interface_name=? ORDER BY updated_at DESC, id DESC LIMIT 1",
+        (policy.host_id, policy.interface_name),
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Network interface not found")
+    now_ms = int(time.time() * 1000)
+    await db.execute(
+        "UPDATE interface_inventory SET subnet_discovery_enabled=?, updated_at=? WHERE id=?",
+        (1 if policy.enabled else 0, now_ms, row["id"]),
+    )
+    result = await _sync_interface_subnets(
+        db,
+        host_id=policy.host_id,
+        interface_name=policy.interface_name,
+        ip_addresses=json.loads(row["ip_addresses"] or "[]"),
+        prefix_lengths=json.loads(row["prefix_lengths"] or "[]"),
+        netmasks=json.loads(row["netmasks"] or "[]"),
+        now_ms=now_ms,
+        actor="dashboard",
+    )
+    await append_event(
+        db,
+        event_type="subnet.interface_policy.updated",
+        summary=f"Subnet discovery {'enabled' if policy.enabled else 'disabled'} for {policy.interface_name}",
+        host_id=policy.host_id,
+        source="dashboard",
+        actor="dashboard",
+        detail={"interface_name": policy.interface_name, "enabled": policy.enabled},
+        timestamp=now_ms,
+    )
+    await db.commit()
+    return {
+        "host_id": policy.host_id,
+        "interface_name": policy.interface_name,
+        "subnet_discovery_enabled": policy.enabled,
+        "associations": result["associations"],
+        "new_cidrs": result["new_cidrs"],
+    }
+
+
+@app.patch("/api/v2/subnets/{subnet_id}", status_code=status.HTTP_200_OK)
+async def update_subnet(
+    subnet_id: str = PathParam(...),
+    payload: dict[str, Any] = Body(...),
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Update a subnet's display name, CIDR, description, or known gateway."""
+    require_dashboard_token(x_dashboard_token)
+    import ipaddress
+
+    now_ms = int(time.time() * 1000)
+    allowed = {"name", "cidr", "description", "gateway"}
+    if not payload or set(payload) - allowed:
+        raise HTTPException(status_code=400, detail="Provide valid subnet fields to update")
+    exists = await db.execute("SELECT id FROM subnets WHERE id=?", (subnet_id,))
+    if await exists.fetchone() is None:
+        raise HTTPException(status_code=404, detail="Subnet not found")
+    updates = dict(payload)
+    if not updates:
+        raise HTTPException(status_code=400, detail="No valid fields to update")
+    if "name" in updates and (not isinstance(updates["name"], str) or not updates["name"].strip()):
+        raise HTTPException(status_code=422, detail="Subnet name must not be empty")
+    if "cidr" in updates:
+        try:
+            network = ipaddress.ip_network(updates["cidr"], strict=False)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="Subnet CIDR is invalid") from exc
+        if not isinstance(network, ipaddress.IPv4Network):
+            raise HTTPException(status_code=422, detail="Only IPv4 subnet CIDRs are supported")
+        membership_cursor = await db.execute(
+            "SELECT ip_address FROM subnet_interfaces WHERE subnet_id=?", (subnet_id,)
+        )
+        for membership in await membership_cursor.fetchall():
+            if ipaddress.ip_address(membership["ip_address"]) not in network:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Corrected CIDR must contain every currently associated interface address",
+                )
+        duplicate = await db.execute(
+            "SELECT id FROM subnets WHERE cidr=? AND id<>?",
+            (str(network), subnet_id),
+        )
+        if await duplicate.fetchone():
+            raise HTTPException(status_code=409, detail="Another subnet already uses this CIDR")
+        updates["cidr"] = str(network)
+        updates["discovery_source"] = "manual"
+    set_clause = ", ".join(f"{k}=?" for k in updates)
+    vals = list(updates.values()) + [now_ms, subnet_id]
+    await db.execute(
+        f"UPDATE subnets SET {set_clause}, updated_at=? WHERE id=?", vals
+    )
+    await append_event(
+        db,
+        event_type="subnet.updated",
+        summary=f"Subnet {subnet_id} configuration updated",
+        source="dashboard",
+        actor="dashboard",
+        detail={"subnet_id": subnet_id, "changes": updates},
+        timestamp=now_ms,
+    )
+    await db.commit()
+    cursor = await db.execute(
+        "SELECT id, name, cidr, description, discovery_source, gateway, discovered_at, last_discovered_at, "
+        "created_at, updated_at FROM subnets WHERE id=?",
+        (subnet_id,),
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Subnet not found")
+    return _subnet_row_to_dict(row)
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Diagnostics engine
+# ---------------------------------------------------------------------------
+
+class DiagnosticRunRequest(BaseModel):
+    host_id: str
+    category: Literal["network", "resource", "windows", "full"] = "full"
+    operator: str | None = None
+
+
+@app.post("/api/v2/diagnostic-runs", status_code=status.HTTP_202_ACCEPTED)
+async def create_diagnostic_run(
+    req: DiagnosticRunRequest,
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Start a new diagnostic run for a host. Returns run_id; checks execute asynchronously."""
+    require_dashboard_token(x_dashboard_token)
+    import uuid
+    import json
+
+    run_id = str(uuid.uuid4())
+    now_ms = int(time.time() * 1000)
+
+    # Verify host exists
+    hrow = await db.execute("SELECT host_id, hostname FROM hosts WHERE host_id=?", (req.host_id,))
+    host = await hrow.fetchone()
+    if host is None:
+        raise HTTPException(status_code=404, detail="Host not found")
+
+    await db.execute(
+        "INSERT INTO diagnostic_runs(id, host_id, category, status, started_at, operator) "
+        "VALUES (?, ?, ?, 'pending', ?, ?)",
+        (run_id, req.host_id, req.category, now_ms, req.operator),
+    )
+
+    await append_event(
+        db,
+        event_type="diagnostic.run.started",
+        host_id=req.host_id,
+        summary=f"Diagnostic run started: {req.category}",
+        detail={"run_id": run_id, "category": req.category},
+        actor=req.operator,
+    )
+    await db.commit()
+
+    asyncio.create_task(
+        _execute_diagnostic_run(run_id, req.host_id, req.category, req.operator)
+    )
+
+    return {"id": run_id, "run_id": run_id, "host_id": req.host_id, "category": req.category,
+            "status": "pending", "started_at": now_ms}
+
+
+@app.get("/api/v2/diagnostic-runs")
+async def list_diagnostic_runs(
+    host_id: str | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=100),
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> list[dict[str, Any]]:
+    """List diagnostic runs, optionally filtered by host."""
+    require_dashboard_token(x_dashboard_token)
+    if host_id:
+        cursor = await db.execute(
+            "SELECT r.*, h.hostname FROM diagnostic_runs r "
+            "LEFT JOIN hosts h ON r.host_id=h.host_id "
+            "WHERE r.host_id=? ORDER BY r.started_at DESC LIMIT ?",
+            (host_id, limit)
+        )
+    else:
+        cursor = await db.execute(
+            "SELECT r.*, h.hostname FROM diagnostic_runs r "
+            "LEFT JOIN hosts h ON r.host_id=h.host_id "
+            "ORDER BY r.started_at DESC LIMIT ?",
+            (limit,)
+        )
+    return [dict(row) for row in await cursor.fetchall()]
+
+
+@app.get("/api/v2/diagnostic-runs/{run_id}")
+async def get_diagnostic_run(
+    run_id: str = PathParam(...),
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Get a diagnostic run with all its check results."""
+    require_dashboard_token(x_dashboard_token)
+    rrow = await db.execute(
+        "SELECT r.*, h.hostname FROM diagnostic_runs r "
+        "LEFT JOIN hosts h ON r.host_id=h.host_id WHERE r.id=?",
+        (run_id,)
+    )
+    run = await rrow.fetchone()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Diagnostic run not found")
+    import json
+    result = dict(run)
+    res_cursor = await db.execute(
+        "SELECT * FROM diagnostic_results WHERE run_id=? ORDER BY id",
+        (run_id,)
+    )
+    results = []
+    for r in await res_cursor.fetchall():
+        rd = dict(r)
+        if rd.get("evidence"):
+            try:
+                rd["evidence"] = json.loads(rd["evidence"])
+            except (json.JSONDecodeError, TypeError):
+                pass
+        results.append(rd)
+    result["results"] = results
+    return result
+
+
+@app.get("/api/v2/diagnostic-runs/{run_id}/results")
+async def get_diagnostic_run_results(
+    run_id: str = PathParam(...),
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> list[dict[str, Any]]:
+    """Get individual check results for a diagnostic run."""
+    require_dashboard_token(x_dashboard_token)
+    import json
+    cursor = await db.execute(
+        "SELECT * FROM diagnostic_results WHERE run_id=? ORDER BY id",
+        (run_id,)
+    )
+    results = []
+    for r in await cursor.fetchall():
+        rd = dict(r)
+        if rd.get("evidence"):
+            try:
+                rd["evidence"] = json.loads(rd["evidence"])
+            except (json.JSONDecodeError, TypeError):
+                pass
+        results.append(rd)
+    return results
+
+
+async def _execute_diagnostic_run(
+    run_id: str,
+    host_id: str,
+    category: str,
+    operator: str | None,
+) -> None:
+    """Background task: execute all checks for a diagnostic run and persist results."""
+    import json
+    import aiosqlite
+    from server.db_v2 import initialize as _init_db
+
+    # Re-open the database (background tasks can't reuse the request-scoped connection)
+    db_path = resolve_db_path()
+    async with aiosqlite.connect(db_path) as bg_db:
+        bg_db.row_factory = aiosqlite.Row
+        await bg_db.execute("PRAGMA journal_mode=WAL")
+        await bg_db.execute("PRAGMA foreign_keys=ON")
+
+        try:
+            await bg_db.execute(
+                "UPDATE diagnostic_runs SET status='running' WHERE id=?", (run_id,)
+            )
+            await bg_db.commit()
+
+            checks = _get_checks_for_category(category)
+            now_ms = int(time.time() * 1000)
+
+            # Insert all checks in 'pending' state
+            for chk in checks:
+                await bg_db.execute(
+                    "INSERT INTO diagnostic_results"
+                    "(run_id, host_id, check_id, check_type, check_name, status, started_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+                    (run_id, host_id, chk["check_id"], chk["check_type"], chk["name"], now_ms)
+                )
+            await bg_db.commit()
+
+            # Execute each check
+            for chk in checks:
+                chk_start = int(time.time() * 1000)
+                try:
+                    result = await _run_single_check(chk, host_id, bg_db)
+                    chk_end = int(time.time() * 1000)
+                    await bg_db.execute(
+                        "UPDATE diagnostic_results SET status=?, started_at=?, completed_at=?, "
+                        "duration_ms=?, result_value=?, result_unit=?, evidence=?, "
+                        "explanation=?, recommendation=?, error_detail=? "
+                        "WHERE run_id=? AND check_id=?",
+                        (
+                            result["status"],
+                            chk_start, chk_end,
+                            chk_end - chk_start,
+                            result.get("value"),
+                            result.get("unit"),
+                            json.dumps(result.get("evidence")) if result.get("evidence") else None,
+                            result.get("explanation"),
+                            result.get("recommendation"),
+                            result.get("error"),
+                            run_id, chk["check_id"],
+                        )
+                    )
+                    await bg_db.commit()
+                except Exception as exc:
+                    import logging
+                    logging.getLogger(__name__).exception(
+                        "diagnostic_check_failed run=%s check=%s", run_id, chk["check_id"]
+                    )
+                    chk_end = int(time.time() * 1000)
+                    await bg_db.execute(
+                        "UPDATE diagnostic_results SET status='unavailable', "
+                        "started_at=?, completed_at=?, duration_ms=?, error_detail=? "
+                        "WHERE run_id=? AND check_id=?",
+                        (chk_start, chk_end, chk_end - chk_start, str(exc), run_id, chk["check_id"])
+                    )
+                    await bg_db.commit()
+
+            # Mark run completed
+            done_ms = int(time.time() * 1000)
+            await bg_db.execute(
+                "UPDATE diagnostic_runs SET status='completed', completed_at=? WHERE id=?",
+                (done_ms, run_id)
+            )
+            await bg_db.commit()
+
+            # Emit completion event
+            # Count failures
+            fc = await bg_db.execute(
+                "SELECT COUNT(*) FROM diagnostic_results WHERE run_id=? AND status='failure'",
+                (run_id,)
+            )
+            fail_count = (await fc.fetchone())[0]
+            failed_checks_cursor = await bg_db.execute(
+                "SELECT check_id FROM diagnostic_results WHERE run_id=? AND status='failure' "
+                "ORDER BY check_id",
+                (run_id,),
+            )
+            failed_checks = [row["check_id"] for row in await failed_checks_cursor.fetchall()]
+            if failed_checks:
+                await append_event(
+                    bg_db,
+                    event_type="diagnostic.failure",
+                    host_id=host_id,
+                    severity="warning",
+                    summary=f"Diagnostic run found {fail_count} failing check(s)",
+                    detail={"run_id": run_id, "failed_checks": failed_checks},
+                    actor=operator,
+                )
+            await append_event(
+                bg_db,
+                event_type="diagnostic.run.completed",
+                host_id=host_id,
+                summary=f"Diagnostic run completed ({fail_count} failures)",
+                detail={"run_id": run_id, "failures": fail_count},
+                actor=operator,
+            )
+            await bg_db.commit()
+
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).exception("diagnostic_run_failed run=%s", run_id)
+            done_ms = int(time.time() * 1000)
+            await bg_db.execute(
+                "UPDATE diagnostic_runs SET status='failed', completed_at=? WHERE id=?",
+                (done_ms, run_id)
+            )
+            await append_event(
+                bg_db,
+                event_type="diagnostic.run.failed",
+                host_id=host_id,
+                severity="error",
+                summary="Diagnostic run could not complete",
+                detail={"run_id": run_id, "error": str(exc)},
+                actor=operator,
+            )
+            await bg_db.commit()
+
+
+def _get_checks_for_category(category: str) -> list[dict]:
+    """Return the check catalog for the requested category."""
+    network_checks = [
+        {"check_id": "net.interface_status", "check_type": "network", "name": "Interface status"},
+        {"check_id": "net.ip_config", "check_type": "network", "name": "IP configuration"},
+        {"check_id": "net.gateway_reach", "check_type": "network", "name": "Default gateway reachability"},
+        {"check_id": "net.dns_config", "check_type": "network", "name": "DNS configuration"},
+        {"check_id": "net.dns_resolution", "check_type": "network", "name": "DNS resolution"},
+        {"check_id": "net.packet_loss", "check_type": "network", "name": "Packet loss"},
+        {"check_id": "net.latency_jitter", "check_type": "network", "name": "Latency and jitter"},
+        {"check_id": "net.route_info", "check_type": "network", "name": "Route information"},
+        {"check_id": "net.internet", "check_type": "network", "name": "Internet connectivity"},
+        {"check_id": "net.port_connectivity", "check_type": "network", "name": "Configured port connectivity"},
+    ]
+    resource_checks = [
+        {"check_id": "resource.cpu_pressure", "check_type": "resource", "name": "CPU pressure"},
+        {"check_id": "resource.mem_pressure", "check_type": "resource", "name": "Memory pressure"},
+        {"check_id": "resource.disk_capacity", "check_type": "resource", "name": "Disk capacity"},
+        {"check_id": "resource.disk_free", "check_type": "resource", "name": "Disk free space"},
+        {"check_id": "resource.top_cpu_procs", "check_type": "resource", "name": "Top CPU processes"},
+        {"check_id": "resource.top_mem_procs", "check_type": "resource", "name": "Top memory processes"},
+        {"check_id": "resource.process_state", "check_type": "resource", "name": "Recent process state"},
+    ]
+    windows_checks = [
+        {"check_id": "win.system_errors", "check_type": "windows", "name": "System event log errors"},
+        {"check_id": "win.app_errors", "check_type": "windows", "name": "Application event log errors"},
+        {"check_id": "win.service_status", "check_type": "windows", "name": "Selected service status"},
+        {"check_id": "win.system_config", "check_type": "windows", "name": "System configuration"},
+    ]
+    if category == "network":
+        return network_checks
+    elif category == "resource":
+        return resource_checks
+    elif category == "windows":
+        return windows_checks
+    else:  # full
+        return network_checks + resource_checks + windows_checks
+
+
+async def _run_single_check(chk: dict, host_id: str, db: Any) -> dict:
+    """Execute one diagnostic check against stored telemetry. Never fabricates results.
+
+    All results come from data already in the database (last measured values).
+    Returns a dict with keys: status, value, unit, evidence, explanation, recommendation, error.
+    """
+    import json
+    check_id = chk["check_id"]
+    now_ms = int(time.time() * 1000)
+    # Look back 10 minutes for recent telemetry
+    lookback_ms = now_ms - 10 * 60 * 1000
+
+    # ── Network checks ────────────────────────────────────────────────────────
+    if check_id == "net.interface_status":
+        cursor = await db.execute(
+            "SELECT interface_name, interface_type, adapter_class, ip_addresses, is_virtual, updated_at "
+            "FROM interface_inventory WHERE host_id=? "
+            "ORDER BY updated_at DESC",
+            (host_id,)
+        )
+        rows = await cursor.fetchall()
+        # De-duplicate: keep most recent per interface name
+        seen = {}
+        for r in rows:
+            name = r["interface_name"]
+            if name not in seen:
+                seen[name] = dict(r)
+        ifaces = list(seen.values())
+        if not ifaces:
+            return {"status": "unavailable", "explanation": "No interface data received from agent yet.",
+                    "recommendation": "Ensure the agent is running and sending interface inventory."}
+        metric_cursor = await db.execute(
+            "SELECT value, dimensions, timestamp FROM metrics "
+            "WHERE host_id=? AND metric_id='net.interface_up' AND timestamp>=? "
+            "ORDER BY timestamp DESC LIMIT 1000",
+            (host_id, lookback_ms),
+        )
+        link_states: dict[str, dict[str, Any]] = {}
+        for row in await metric_cursor.fetchall():
+            try:
+                dimensions = json.loads(row["dimensions"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                dimensions = {}
+            interface_name = dimensions.get("interface")
+            if interface_name and interface_name not in link_states:
+                link_states[interface_name] = {
+                    "status": "up" if row["value"] == 1 else "down",
+                    "timestamp": row["timestamp"],
+                }
+
+        evidence = []
+        for iface in ifaces:
+            try:
+                ips = json.loads(iface["ip_addresses"] or "[]")
+            except Exception:
+                ips = []
+            link_state = link_states.get(iface["interface_name"])
+            evidence.append({
+                "interface": iface["interface_name"],
+                "type": iface["interface_type"],
+                "adapter_class": iface["adapter_class"],
+                "ip_addresses": ips,
+                "is_virtual": bool(iface["is_virtual"]),
+                "last_updated": iface["updated_at"],
+                "link_status": link_state["status"] if link_state else "unknown",
+                "link_measured_at": link_state["timestamp"] if link_state else None,
+            })
+        phys = [
+            e for e in evidence
+            if not e["is_virtual"] and e["type"] not in ("loopback", "special")
+            and e["adapter_class"] not in ("system", "loopback")
+        ]
+        measured = [e for e in phys if e["link_status"] != "unknown"]
+        status_v = (
+            "unavailable" if not measured
+            else "warning" if any(e["link_status"] == "down" for e in measured)
+            else "pass"
+        )
+        return {
+            "status": status_v,
+            "evidence": evidence,
+            "explanation": (
+                f"Found {len(ifaces)} interface(s), {len(phys)} physical; "
+                f"{len(measured)} physical link state(s) measured."
+            ),
+            "recommendation": (
+                None if status_v == "pass"
+                else "Check whether a down physical interface is expected; link status alone does not establish a connectivity failure."
+                if status_v == "warning"
+                else "No recent physical link-state measurements are available. Ensure the agent is collecting interface metrics."
+            ),
+        }
+
+    elif check_id == "net.ip_config":
+        cursor = await db.execute(
+            "SELECT interface_name, ip_addresses, prefix_lengths, netmasks, is_virtual, updated_at "
+            "FROM interface_inventory WHERE host_id=? ORDER BY updated_at DESC",
+            (host_id,)
+        )
+        rows = await cursor.fetchall()
+        seen = {}
+        for r in rows:
+            if r["interface_name"] not in seen:
+                seen[r["interface_name"]] = dict(r)
+        evidence = []
+        misconfigured = []
+        for name, iface in seen.items():
+            try:
+                ips = json.loads(iface["ip_addresses"] or "[]")
+                prefixes = json.loads(iface["prefix_lengths"] or "[]")
+                netmasks = json.loads(iface["netmasks"] or "[]")
+            except Exception:
+                ips, prefixes, netmasks = [], [], []
+            for idx, ip in enumerate(ips):
+                pl = prefixes[idx] if idx < len(prefixes) else None
+                netmask = netmasks[idx] if idx < len(netmasks) else None
+                evidence.append({
+                    "interface": name,
+                    "ip": ip,
+                    "prefix_len": pl,
+                    "netmask": netmask,
+                    "updated_at": iface["updated_at"],
+                })
+                if pl is None:
+                    misconfigured.append(ip)
+        if not evidence:
+            return {"status": "unavailable", "explanation": "No IP configuration data available."}
+        status_v = "warning" if misconfigured else "pass"
+        return {
+            "status": status_v,
+            "evidence": evidence,
+            "explanation": f"{len(evidence)} address(es) found. "
+                           + (f"{len(misconfigured)} missing prefix length." if misconfigured else "All have prefix lengths."),
+            "recommendation": "Ensure agent sends netmask data with interface inventory." if misconfigured else None,
+        }
+
+    elif check_id == "net.gateway_reach":
+        cursor = await db.execute(
+            "SELECT value, dimensions, timestamp FROM metrics WHERE host_id=? AND metric_id='probe.gateway' "
+            "AND timestamp >= ? ORDER BY timestamp DESC LIMIT 10",
+            (host_id, lookback_ms)
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return {"status": "unavailable", "explanation": "No gateway probe data in last 10 minutes.",
+                    "recommendation": "Ensure agent probe collector is running."}
+        values = [r["value"] for r in rows]
+        latest = values[0]
+        status_v = "pass" if latest == 1.0 else "failure"
+        try:
+            dimensions = json.loads(rows[0]["dimensions"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            dimensions = {}
+        return {
+            "status": status_v,
+            "value": latest,
+            "unit": "boolean",
+            "evidence": {
+                "target": dimensions.get("target"),
+                "interface_ip": dimensions.get("interface_ip"),
+                "method": "agent ICMP echo probe",
+                "samples": [
+                    {"value": r["value"], "timestamp": r["timestamp"]}
+                    for r in rows
+                ],
+            },
+            "explanation": f"Latest gateway probe: {'reachable' if latest == 1.0 else 'unreachable'}. "
+                           f"{sum(1 for v in values if v == 1.0)}/{len(values)} probes succeeded.",
+            "recommendation": None if status_v == "pass" else
+                "The agent received no ICMP reply from the reported gateway target. Verify IP/subnet and gateway configuration; check ICMP policy and repeat the probe before concluding the gateway is unavailable.",
+            "error": None if status_v == "pass" else "no_icmp_reply",
+        }
+
+    elif check_id == "net.dns_config":
+        return {
+            "status": "unavailable",
+            "explanation": "The agent reports DNS resolution outcomes but does not currently report configured resolver addresses.",
+            "recommendation": "Inspect the host's configured DNS servers directly; DNS resolution results are shown in the separate DNS resolution check.",
+        }
+
+    elif check_id == "net.dns_resolution":
+        cursor = await db.execute(
+            "SELECT value, dimensions, timestamp FROM metrics WHERE host_id=? AND metric_id='probe.dns' "
+            "AND timestamp >= ? ORDER BY timestamp DESC LIMIT 10",
+            (host_id, lookback_ms)
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return {"status": "unavailable", "explanation": "No DNS resolution data available."}
+        values = [r["value"] for r in rows]
+        success_rate = sum(values) / len(values) * 100
+        status_v = "pass" if success_rate >= 80 else ("warning" if success_rate >= 50 else "failure")
+        try:
+            latest_dimensions = json.loads(rows[0]["dimensions"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            latest_dimensions = {}
+        latest_failed = rows[0]["value"] == 0
+        failure_type = latest_dimensions.get("failure_type")
+        samples = []
+        for row in rows:
+            try:
+                row_dimensions = json.loads(row["dimensions"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                row_dimensions = {}
+            samples.append({
+                "resolved": row["value"] == 1,
+                "timestamp": row["timestamp"],
+                "failure_type": row_dimensions.get("failure_type"),
+            })
+        return {
+            "status": status_v,
+            "value": round(success_rate, 1),
+            "unit": "percent",
+            "evidence": {
+                "query_name": latest_dimensions.get("target", "example.com"),
+                "resolver_address": None,
+                "resolver_address_status": "not_reported_by_agent",
+                "latest_failure_type": failure_type if latest_failed else None,
+                "latest_resolved_addresses": latest_dimensions.get("resolved_addresses"),
+                "success_rate_pct": round(success_rate, 1),
+                "sample_count": len(values),
+                "samples": samples,
+            },
+            "explanation": (
+                f"The system resolver {'failed to resolve' if latest_failed else 'resolved'} "
+                f"{latest_dimensions.get('target', 'example.com')} in the latest probe; "
+                f"success rate {success_rate:.0f}% over {len(values)} probe(s)."
+            ),
+            "recommendation": None if status_v == "pass" else
+                "Inspect the configured DNS resolver and its network reachability, then repeat the same query. This lookup failure alone does not establish DNS as the root cause.",
+            "error": (
+                failure_type or "agent_did_not_report_failure_type"
+                if latest_failed else None
+            ),
+        }
+
+    elif check_id == "net.packet_loss":
+        cursor = await db.execute(
+            "SELECT value, timestamp FROM metrics WHERE host_id=? AND metric_id='probe.loss' "
+            "AND timestamp >= ? ORDER BY timestamp DESC LIMIT 10",
+            (host_id, lookback_ms)
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return {"status": "unavailable", "explanation": "No packet loss data in last 10 minutes."}
+        latest = rows[0]["value"]
+        avg_loss = sum(r["value"] for r in rows) / len(rows)
+        status_v = "pass" if avg_loss < 1.0 else ("warning" if avg_loss < 5.0 else "failure")
+        return {
+            "status": status_v,
+            "value": round(avg_loss, 2),
+            "unit": "percent",
+            "evidence": {"latest_pct": latest, "avg_pct": round(avg_loss, 2),
+                         "samples": [{"value": r["value"], "timestamp": r["timestamp"]} for r in rows]},
+            "explanation": f"Average packet loss: {avg_loss:.1f}% (latest: {latest:.1f}%).",
+            "recommendation": None if status_v == "pass" else
+                "Packet loss detected. Repeat measurements, check link quality, congestion, and ICMP filtering.",
+        }
+
+    elif check_id == "net.latency_jitter":
+        cursor = await db.execute(
+            "SELECT value, timestamp FROM metrics WHERE host_id=? AND metric_id='probe.latency' "
+            "AND timestamp >= ? ORDER BY timestamp DESC LIMIT 10",
+            (host_id, lookback_ms)
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return {"status": "unavailable", "explanation": "No latency data in last 10 minutes."}
+        values = [r["value"] for r in rows if r["value"] is not None]
+        if not values:
+            return {"status": "unavailable", "explanation": "Latency values are null."}
+        avg_lat = sum(values) / len(values)
+        jitter_cursor = await db.execute(
+            "SELECT value, timestamp FROM metrics WHERE host_id=? AND metric_id='probe.jitter' "
+            "AND timestamp >= ? ORDER BY timestamp DESC LIMIT 1",
+            (host_id, lookback_ms),
+        )
+        jitter_row = await jitter_cursor.fetchone()
+        jitter = jitter_row["value"] if jitter_row else None
+        status_v = "pass" if avg_lat < 100 else ("warning" if avg_lat < 500 else "failure")
+        return {
+            "status": status_v,
+            "value": round(avg_lat, 2),
+            "unit": "milliseconds",
+            "evidence": {"avg_ms": round(avg_lat, 2), "max_ms": max(values),
+                         "min_ms": min(values),
+                         "jitter_ms": round(jitter, 2) if jitter is not None else None,
+                         "jitter_timestamp": jitter_row["timestamp"] if jitter_row else None,
+                         "jitter_method": "mean absolute RTT change between consecutive replies",
+                         "sample_count": len(values)},
+            "explanation": (
+                f"Average latency: {avg_lat:.1f} ms; "
+                f"jitter: {jitter:.1f} ms." if jitter is not None
+                else f"Average latency: {avg_lat:.1f} ms; jitter not measured."
+            ),
+            "recommendation": None if status_v == "pass" else
+                "High latency observed. Check network path, congestion, and gateway configuration.",
+        }
+
+    elif check_id == "net.route_info":
+        route_cursor = await db.execute(
+            "SELECT value, dimensions, timestamp FROM metrics "
+            "WHERE host_id=? AND metric_id='probe.gateway' "
+            "AND timestamp >= ? ORDER BY timestamp DESC LIMIT 1",
+            (host_id, lookback_ms)
+        )
+        route = await route_cursor.fetchone()
+        if route is None:
+            return {
+                "status": "unavailable",
+                "explanation": "No recent agent default-route probe is available.",
+                "recommendation": "Ensure the agent route and gateway probe is collecting current measurements.",
+            }
+        try:
+            dimensions = json.loads(route["dimensions"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            dimensions = {}
+        gateway = dimensions.get("target")
+        interface_ip = dimensions.get("interface_ip")
+        if not gateway:
+            return {
+                "status": "unavailable",
+                "evidence": {"interface_ip": interface_ip, "timestamp": route["timestamp"]},
+                "explanation": "The agent did not report a default-route gateway target.",
+                "recommendation": "Verify that the host has an IPv4 default route and that agent route collection is supported.",
+            }
+        return {
+            "status": "pass",
+            "evidence": {
+                "default_gateway": gateway,
+                "egress_interface_ip": interface_ip,
+                "gateway_probe_reachable": route["value"] == 1,
+                "timestamp": route["timestamp"],
+                "source": "agent default-route discovery",
+            },
+            "explanation": (
+                f"Agent reported default gateway {gateway}"
+                + (f" through interface address {interface_ip}." if interface_ip else ".")
+            ),
+            "recommendation": None,
+        }
+
+    elif check_id == "net.internet":
+        cursor = await db.execute(
+            "SELECT value, dimensions, timestamp FROM metrics WHERE host_id=? AND metric_id='internet.check' "
+            "AND timestamp >= ? ORDER BY timestamp DESC LIMIT 5",
+            (host_id, lookback_ms)
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return {"status": "unavailable", "explanation": "No internet connectivity probe in last 10 minutes."}
+        latest = rows[0]["value"]
+        status_v = "pass" if latest == 1.0 else "failure"
+        try:
+            dimensions = json.loads(rows[0]["dimensions"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            dimensions = {}
+        return {
+            "status": status_v,
+            "value": latest,
+            "unit": "boolean",
+            "evidence": {
+                "target": dimensions.get("target"),
+                "method": "agent TCP connection",
+                "samples": [
+                    {"value": r["value"], "timestamp": r["timestamp"]}
+                    for r in rows
+                ],
+            },
+            "explanation": f"Internet connectivity: {'available' if latest == 1.0 else 'unavailable'}.",
+            "recommendation": None if status_v == "pass" else
+                "The agent could not establish a TCP connection to the configured endpoint. Check route, DNS if the target is a hostname, and egress policy; this result does not isolate a root cause.",
+            "error": None if status_v == "pass" else "tcp_connection_failed",
+        }
+
+    elif check_id == "net.port_connectivity":
+        return {
+            "status": "unavailable",
+            "explanation": "No approved port targets are configured for this host.",
+            "recommendation": "Configure administrator-approved targets before enabling port-connectivity checks.",
+        }
+
+    # ── Resource checks ───────────────────────────────────────────────────────
+    elif check_id == "resource.cpu_pressure":
+        cursor = await db.execute(
+            "SELECT value, timestamp FROM metrics WHERE host_id=? AND metric_id='cpu.total' "
+            "AND timestamp >= ? ORDER BY timestamp DESC LIMIT 20",
+            (host_id, lookback_ms)
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return {"status": "unavailable", "explanation": "No CPU data in last 10 minutes."}
+        values = [r["value"] for r in rows]
+        avg_cpu = sum(values) / len(values)
+        max_cpu = max(values)
+        status_v = "pass" if avg_cpu < 80 else ("warning" if avg_cpu < 95 else "failure")
+        return {
+            "status": status_v,
+            "value": round(avg_cpu, 1),
+            "unit": "percent",
+            "evidence": {"avg_pct": round(avg_cpu, 1), "max_pct": round(max_cpu, 1),
+                         "sample_count": len(values)},
+            "explanation": f"CPU utilization: avg {avg_cpu:.1f}%, max {max_cpu:.1f}% over {len(values)} samples.",
+            "recommendation": None if status_v == "pass" else
+                "High CPU utilization. Check top CPU processes for runaway workloads.",
+        }
+
+    elif check_id == "resource.mem_pressure":
+        cursor = await db.execute(
+            "SELECT value, timestamp FROM metrics WHERE host_id=? AND metric_id='mem.used_pct' "
+            "AND timestamp >= ? ORDER BY timestamp DESC LIMIT 10",
+            (host_id, lookback_ms)
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return {"status": "unavailable", "explanation": "No memory data in last 10 minutes."}
+        values = [r["value"] for r in rows]
+        avg_mem = sum(values) / len(values)
+        status_v = "pass" if avg_mem < 80 else ("warning" if avg_mem < 95 else "failure")
+        return {
+            "status": status_v,
+            "value": round(avg_mem, 1),
+            "unit": "percent",
+            "evidence": {"avg_pct": round(avg_mem, 1), "max_pct": round(max(values), 1)},
+            "explanation": f"Memory utilization: avg {avg_mem:.1f}%.",
+            "recommendation": None if status_v == "pass" else
+                "High memory utilization. Review top memory processes and consider increasing RAM or reducing workload.",
+        }
+
+    elif check_id == "resource.process_state":
+        latest_cursor = await db.execute(
+            "SELECT MAX(timestamp) FROM process_snapshots "
+            "WHERE host_id=? AND timestamp >= ?",
+            (host_id, lookback_ms),
+        )
+        latest_row = await latest_cursor.fetchone()
+        sampled_at = latest_row[0] if latest_row else None
+        if sampled_at is None:
+            return {
+                "status": "unavailable",
+                "explanation": "No process snapshots were received in the last 10 minutes.",
+                "recommendation": "Ensure the agent process collector is running.",
+            }
+        process_cursor = await db.execute(
+            "SELECT name, pid, cpu_pct, mem_bytes, timestamp FROM process_snapshots "
+            "WHERE host_id=? AND timestamp=? ORDER BY cpu_pct DESC, mem_bytes DESC",
+            (host_id, sampled_at),
+        )
+        process_rows = await process_cursor.fetchall()
+        processes = [
+            {
+                "name": row["name"],
+                "pid": row["pid"],
+                "cpu_pct": row["cpu_pct"],
+                "memory_bytes": row["mem_bytes"],
+            }
+            for row in process_rows
+        ]
+        return {
+            "status": "pass" if processes else "unavailable",
+            "evidence": {"sampled_at": sampled_at, "processes": processes},
+            "explanation": (
+                f"{len(processes)} process(es) were present in the latest agent snapshot. "
+                "Presence at collection time does not establish current process state."
+            ),
+            "recommendation": None if processes else "Ensure the agent process collector is running.",
+        }
+
+    elif check_id in ("resource.disk_capacity", "resource.disk_free"):
+        cursor = await db.execute(
+            "SELECT device, mountpoint, used_pct, free_bytes, total_bytes, updated_at "
+            "FROM disk_partitions WHERE host_id=? ORDER BY updated_at DESC",
+            (host_id,)
+        )
+        rows = await cursor.fetchall()
+        # De-duplicate by mountpoint
+        seen = {}
+        for r in rows:
+            if r["mountpoint"] not in seen:
+                seen[r["mountpoint"]] = dict(r)
+        partitions = list(seen.values())
+        if not partitions:
+            return {"status": "unavailable", "explanation": "No disk partition data available."}
+        critical = [p for p in partitions if p["used_pct"] > 90]
+        warnings = [p for p in partitions if 80 < p["used_pct"] <= 90]
+        status_v = "failure" if critical else ("warning" if warnings else "pass")
+        return {
+            "status": status_v,
+            "evidence": [{"mountpoint": p["mountpoint"], "used_pct": p["used_pct"],
+                           "free_gb": round(p["free_bytes"] / (1024**3), 2),
+                           "total_gb": round(p["total_bytes"] / (1024**3), 2)} for p in partitions],
+            "explanation": f"{len(partitions)} partition(s). "
+                           + (f"{len(critical)} above 90%, {len(warnings)} above 80%."
+                              if critical or warnings else "All partitions have adequate space."),
+            "recommendation": None if status_v == "pass" else
+                "Low disk space detected. Clean up temporary files or expand storage.",
+        }
+
+    elif check_id == "resource.top_cpu_procs":
+        cursor = await db.execute(
+            "SELECT name, pid, cpu_pct, mem_bytes, timestamp FROM process_snapshots "
+            "WHERE host_id=? AND timestamp >= ? ORDER BY cpu_pct DESC LIMIT 10",
+            (host_id, lookback_ms)
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return {"status": "unavailable", "explanation": "No process data in last 10 minutes."}
+        procs = [{"name": r["name"], "pid": r["pid"], "cpu_pct": r["cpu_pct"]} for r in rows]
+        return {
+            "status": "pass",
+            "evidence": {"top_processes": procs},
+            "explanation": f"Top {len(procs)} process(es) by CPU. "
+                           f"Highest: {procs[0]['name']} ({procs[0]['cpu_pct']}%)." if procs else "No processes.",
+            "recommendation": None,
+        }
+
+    elif check_id == "resource.top_mem_procs":
+        cursor = await db.execute(
+            "SELECT name, pid, cpu_pct, mem_bytes, timestamp FROM process_snapshots "
+            "WHERE host_id=? AND timestamp >= ? ORDER BY mem_bytes DESC LIMIT 10",
+            (host_id, lookback_ms)
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return {"status": "unavailable", "explanation": "No process data in last 10 minutes."}
+        procs = [{"name": r["name"], "pid": r["pid"],
+                  "mem_mb": round((r["mem_bytes"] or 0) / (1024**2), 1)} for r in rows]
+        return {
+            "status": "pass",
+            "evidence": {"top_processes": procs},
+            "explanation": f"Top {len(procs)} process(es) by memory.",
+            "recommendation": None,
+        }
+
+    # ── Windows checks ────────────────────────────────────────────────────────
+    elif check_id in ("win.system_errors", "win.app_errors"):
+        channel = "System" if check_id == "win.system_errors" else "Application"
+        state_cursor = await db.execute(
+            "SELECT last_scan_at, scan_error FROM agent_collector_state "
+            "WHERE host_id=? AND collector_name=?",
+            (host_id, f"windows_events:{channel}"),
+        )
+        scan_state = await state_cursor.fetchone()
+        if not scan_state or scan_state["last_scan_at"] is None:
+            return {
+                "status": "unavailable",
+                "explanation": f"No successful {channel} event-log scan has been reported by the agent.",
+                "recommendation": "Verify that the Windows event collector is supported and running on the agent.",
+            }
+        if scan_state["scan_error"]:
+            return {
+                "status": "unavailable",
+                "evidence": {"channel": channel, "last_scan_at": scan_state["last_scan_at"]},
+                "explanation": f"The latest {channel} event-log scan reported an error.",
+                "recommendation": "Review the agent event collector error and Windows event-log access.",
+                "error": scan_state["scan_error"],
+            }
+        if scan_state["last_scan_at"] < now_ms - 10 * 60 * 1000:
+            return {
+                "status": "unavailable",
+                "evidence": {"channel": channel, "last_scan_at": scan_state["last_scan_at"]},
+                "explanation": f"The latest {channel} event-log scan is older than 10 minutes.",
+                "recommendation": "Ensure the agent is online and the event collector is scheduled.",
+            }
+        cursor = await db.execute(
+            "SELECT event_id, provider, level_display, message, event_time "
+            "FROM windows_events WHERE host_id=? AND channel=? AND level <= 2 "
+            "AND event_time>=? ORDER BY event_time DESC LIMIT 20",
+            (host_id, channel, now_ms - 24 * 60 * 60 * 1000),
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return {
+                "status": "pass",
+                "evidence": {
+                    "channel": channel,
+                    "event_count": 0,
+                    "scanned_at": scan_state["last_scan_at"],
+                    "lookback_hours": 24,
+                },
+                "explanation": f"No critical/error events were found in the last 24 hours of the {channel} log.",
+                "recommendation": None,
+            }
+        events = [
+            {
+                "event_id": row["event_id"],
+                "provider": row["provider"],
+                "level": row["level_display"],
+                "message": (row["message"] or "")[:200],
+                "event_time": row["event_time"],
+            }
+            for row in rows
+        ]
+        return {
+            "status": "warning",
+            "evidence": {
+                "channel": channel,
+                "event_count": len(events),
+                "scanned_at": scan_state["last_scan_at"],
+                "lookback_hours": 24,
+                "events": events[:10],
+            },
+            "explanation": f"Found {len(events)} critical/error event(s) in the last 24 hours of the {channel} log.",
+            "recommendation": (
+                "Review System event log for hardware or driver errors."
+                if channel == "System"
+                else "Review Application event log for application crashes or errors."
+            ),
+        }
+
+    elif check_id == "win.service_status":
+        return {
+            "status": "unavailable",
+            "explanation": "No selected-service status snapshots are currently collected for this host.",
+            "recommendation": "Configure the services to monitor and enable read-only service-state collection.",
+        }
+
+    elif check_id == "win.system_config":
+        return {
+            "status": "unavailable",
+            "explanation": "No system-configuration policy is configured for comparison.",
+            "recommendation": "Define the expected system configuration before evaluating compliance.",
+        }
+
+    # Fallback
+    return {"status": "unavailable", "explanation": f"Unknown check ID: {check_id}"}
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Settings API
+# ---------------------------------------------------------------------------
+
+# Default settings catalog
+DEFAULT_SETTINGS: list[dict] = [
+    # General
+    {"key": "general.app_name", "category": "general", "value": '"NetPulse"'},
+    {"key": "general.default_theme", "category": "general", "value": '"dark"'},
+    {"key": "general.timezone", "category": "general", "value": '"UTC"'},
+    {"key": "general.date_format", "category": "general", "value": '"YYYY-MM-DD HH:mm:ss"'},
+    # Monitoring
+    {"key": "monitoring.heartbeat_interval", "category": "monitoring", "value": "30"},
+    {"key": "monitoring.offline_threshold", "category": "monitoring", "value": "120"},
+    {"key": "monitoring.stale_threshold", "category": "monitoring", "value": "60"},
+    {"key": "monitoring.metric_interval", "category": "monitoring", "value": "5"},
+    {"key": "monitoring.process_interval", "category": "monitoring", "value": "60"},
+    {"key": "monitoring.probe_interval", "category": "monitoring", "value": "10"},
+    {"key": "monitoring.retention_raw_days", "category": "monitoring", "value": "30"},
+    {"key": "monitoring.retention_1m_days", "category": "monitoring", "value": "90"},
+    {"key": "monitoring.retention_1h_days", "category": "monitoring", "value": "365"},
+    # Alerting
+    {"key": "alerting.default_enabled", "category": "alerting", "value": "true"},
+    {"key": "alerting.eval_window_seconds", "category": "alerting", "value": "300"},
+    {"key": "alerting.grace_period_seconds", "category": "alerting", "value": "120"},
+    {"key": "alerting.cpu_warn_threshold", "category": "alerting", "value": "80"},
+    {"key": "alerting.cpu_critical_threshold", "category": "alerting", "value": "95"},
+    {"key": "alerting.mem_warn_threshold", "category": "alerting", "value": "80"},
+    {"key": "alerting.mem_critical_threshold", "category": "alerting", "value": "95"},
+    {"key": "alerting.disk_warn_threshold", "category": "alerting", "value": "80"},
+    {"key": "alerting.disk_critical_threshold", "category": "alerting", "value": "90"},
+    {"key": "alerting.silence_default_minutes", "category": "alerting", "value": "60"},
+    # Notification preferences
+    {"key": "notifications.in_app_enabled", "category": "notifications", "value": "true"},
+    {"key": "notifications.email_enabled", "category": "notifications", "value": "false"},
+    {"key": "notifications.webhook_enabled", "category": "notifications", "value": "false"},
+]
+
+
+async def _ensure_default_settings(db: Any) -> None:
+    """Seed default settings if they don't exist."""
+    now_ms = int(time.time() * 1000)
+    for s in DEFAULT_SETTINGS:
+        await db.execute(
+            "INSERT OR IGNORE INTO settings(key, category, value, updated_at) VALUES (?, ?, ?, ?)",
+            (s["key"], s["category"], s["value"], now_ms)
+        )
+
+
+@app.get("/api/v2/settings")
+async def get_settings(
+    category: str | None = Query(default=None),
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Get all settings, optionally filtered by category."""
+    require_dashboard_token(x_dashboard_token)
+    import json
+    await _ensure_default_settings(db)
+    await db.commit()
+    if category:
+        cursor = await db.execute(
+            "SELECT key, category, value, updated_at, updated_by FROM settings WHERE category=? ORDER BY key",
+            (category,)
+        )
+    else:
+        cursor = await db.execute(
+            "SELECT key, category, value, updated_at, updated_by FROM settings ORDER BY category, key"
+        )
+    rows = await cursor.fetchall()
+    result: dict[str, Any] = {}
+    for row in rows:
+        cat = row["category"]
+        if cat not in result:
+            result[cat] = {}
+        try:
+            result[cat][row["key"].split(".", 1)[-1]] = {
+                "value": json.loads(row["value"]),
+                "raw_key": row["key"],
+                "updated_at": row["updated_at"],
+                "updated_by": row["updated_by"],
+            }
+        except (json.JSONDecodeError, TypeError):
+            result[cat][row["key"].split(".", 1)[-1]] = {
+                "value": row["value"],
+                "raw_key": row["key"],
+                "updated_at": row["updated_at"],
+                "updated_by": row["updated_by"],
+            }
+    return result
+
+
+@app.patch("/api/v2/settings")
+async def update_settings(
+    updates: dict[str, Any],
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Update one or more settings. Payload: {key: value, ...}."""
+    require_dashboard_token(x_dashboard_token)
+    import json
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    allowed_date_formats = {
+        "YYYY-MM-DD HH:mm:ss",
+        "MM/DD/YYYY HH:mm:ss",
+        "DD/MM/YYYY HH:mm:ss",
+        "locale",
+    }
+    for key, value in updates.items():
+        if any(secret in key.lower() for secret in ("secret", "password", "token", "credential", "api_key")):
+            raise HTTPException(
+                status_code=422,
+                detail="Secrets must be stored in a notification channel, not application settings",
+            )
+        if key == "general.app_name" and (
+            not isinstance(value, str) or not value.strip() or len(value) > 64
+        ):
+            raise HTTPException(status_code=422, detail="Application name must be 1-64 characters")
+        if key == "general.default_theme" and value not in ("dark", "light"):
+            raise HTTPException(status_code=422, detail="Default theme must be dark or light")
+        if key == "general.timezone" and value != "local":
+            try:
+                ZoneInfo(str(value))
+            except (ZoneInfoNotFoundError, ValueError, TypeError):
+                raise HTTPException(status_code=422, detail="Timezone must be a valid IANA timezone or 'local'")
+        if key == "general.date_format" and value not in allowed_date_formats:
+            raise HTTPException(status_code=422, detail="Unsupported date format")
+        if key == "alerting.silence_default_minutes":
+            try:
+                minutes = int(value)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="Alert silence must be an integer number of minutes")
+            if not 1 <= minutes <= 10080:
+                raise HTTPException(status_code=422, detail="Alert silence must be between 1 and 10080 minutes")
+        if key in {
+            "monitoring.heartbeat_interval",
+            "monitoring.metric_interval",
+            "monitoring.process_interval",
+            "monitoring.probe_interval",
+            "monitoring.stale_threshold",
+            "monitoring.offline_threshold",
+            "monitoring.retention_raw_days",
+            "monitoring.retention_1m_days",
+            "monitoring.retention_1h_days",
+            "alerting.eval_window_seconds",
+            "alerting.grace_period_seconds",
+        }:
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise HTTPException(status_code=422, detail=f"{key} must be a positive integer")
+        if key in {
+            "alerting.cpu_warn_threshold",
+            "alerting.cpu_critical_threshold",
+            "alerting.mem_warn_threshold",
+            "alerting.mem_critical_threshold",
+            "alerting.disk_warn_threshold",
+            "alerting.disk_critical_threshold",
+        }:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+                raise HTTPException(status_code=422, detail=f"{key} must be between 0 and 100")
+        if key in {
+            "alerting.default_enabled",
+            "notifications.in_app_enabled",
+            "notifications.email_enabled",
+            "notifications.webhook_enabled",
+        } and not isinstance(value, bool):
+            raise HTTPException(status_code=422, detail=f"{key} must be a boolean")
+
+    now_ms = int(time.time() * 1000)
+    # Determine operator from token
+    operator = "operator"
+    updated = []
+    for key, value in updates.items():
+        value_json = json.dumps(value)
+        # Determine category from key prefix
+        cat = key.split(".", 1)[0] if "." in key else "general"
+        await db.execute(
+            "INSERT INTO settings(key, category, value, updated_at, updated_by) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at, "
+            "updated_by=excluded.updated_by",
+            (key, cat, value_json, now_ms, operator)
+        )
+        updated.append(key)
+    if updated:
+        await append_event(
+            db,
+            event_type="settings.updated",
+            host_id=None,
+            source="dashboard",
+            summary=f"Settings updated: {', '.join(updated[:5])}",
+            detail={"keys": updated},
+            actor=operator,
+        )
+    await db.commit()
+    return {"updated": updated, "count": len(updated)}
+
+
+@app.get("/api/v2/settings/security")
+async def get_security_settings(
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Return effective authentication and authorization capabilities without secrets."""
+    require_dashboard_token(x_dashboard_token)
+    cursor = await db.execute("SELECT role, COUNT(*) AS count FROM users GROUP BY role ORDER BY role")
+    role_counts = {row["role"]: row["count"] for row in await cursor.fetchall()}
+    return {
+        "authentication_mode": "shared dashboard token with expiring server-side sessions",
+        "active_sessions": active_session_count(),
+        "session_ttl_seconds": SESSION_TTL_SECONDS,
+        "stored_operator_roles": role_counts,
+        "role_based_authorization_enforced": False,
+        "remote_actions_enabled": False,
+    }
+
+
+@app.get("/api/v2/settings/database")
+async def get_database_info(
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Return database diagnostic information (safe, read-only)."""
+    require_dashboard_token(x_dashboard_token)
+    import os
+    db_path = resolve_db_path()
+    try:
+        db_size = os.path.getsize(db_path) if db_path != ":memory:" else 0
+    except OSError:
+        db_size = -1
+    # Schema version
+    sv_cursor = await db.execute("SELECT MAX(version) FROM schema_version")
+    sv_row = await sv_cursor.fetchone()
+    schema_ver = sv_row[0] if sv_row else None
+    health_cursor = await db.execute("PRAGMA quick_check")
+    health_row = await health_cursor.fetchone()
+    health_detail = str(health_row[0]) if health_row else "no result"
+    journal_cursor = await db.execute("PRAGMA journal_mode")
+    journal_row = await journal_cursor.fetchone()
+    wal_mode = bool(journal_row and str(journal_row[0]).lower() == "wal")
+    # Table row counts
+    tables = ["hosts", "metrics", "alerts", "subnets", "diagnostic_runs",
+              "diagnostic_results", "settings", "notification_channels"]
+    table_counts = {}
+    for tbl in tables:
+        try:
+            tc = await db.execute(f"SELECT COUNT(*) FROM {tbl}")
+            table_counts[tbl] = (await tc.fetchone())[0]
+        except Exception:
+            table_counts[tbl] = -1
+    return {
+        "db_path": str(db_path) if db_path != ":memory:" else ":memory:",
+        "db_size_bytes": db_size,
+        "schema_version": schema_ver,
+        "table_counts": table_counts,
+        "wal_mode": wal_mode,
+        "health_status": "healthy" if health_detail.lower() == "ok" else "failure",
+        "health_details": health_detail,
+        "backup_status": "not_configured",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Notification channels
+# ---------------------------------------------------------------------------
+
+@app.get("/api/v2/notification-channels")
+async def list_notification_channels(
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> list[dict[str, Any]]:
+    """List notification channels. Secrets are masked in the response."""
+    require_dashboard_token(x_dashboard_token)
+    import json
+    cursor = await db.execute(
+        "SELECT id, channel_type, name, enabled, config, last_test_at, "
+        "last_test_result, last_test_error, created_at, updated_at "
+        "FROM notification_channels ORDER BY name"
+    )
+    rows = await cursor.fetchall()
+    result = []
+    for row in rows:
+        d = dict(row)
+        cfg = json.loads(d.get("config") or "{}")
+        d["config"] = _mask_notification_config(cfg)
+        result.append(d)
+    return result
+
+
+class NotificationChannelCreate(BaseModel):
+    channel_type: Literal["email", "webhook", "in_app"]
+    name: str
+    enabled: bool = True
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class NotificationChannelUpdate(BaseModel):
+    name: str | None = None
+    enabled: bool | None = None
+    config: dict[str, Any] | None = None
+
+
+def _mask_notification_config(config: dict[str, Any]) -> dict[str, Any]:
+    masked = {}
+    for key, value in config.items():
+        lowered_key = key.lower()
+        if lowered_key == "url" or any(
+            secret in lowered_key for secret in ("secret", "password", "token", "key", "auth", "username")
+        ):
+            masked[key] = "***configured***" if value else None
+        else:
+            masked[key] = value
+    return masked
+
+
+@app.post("/api/v2/notification-channels", status_code=status.HTTP_201_CREATED)
+async def create_notification_channel(
+    payload: NotificationChannelCreate,
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Create a notification channel. Secrets stored server-side only."""
+    require_dashboard_token(x_dashboard_token)
+    import json
+    import uuid
+    channel_id = str(uuid.uuid4())
+    now_ms = int(time.time() * 1000)
+    await db.execute(
+        "INSERT INTO notification_channels(id, channel_type, name, enabled, config, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (channel_id, payload.channel_type, payload.name,
+         1 if payload.enabled else 0,
+         json.dumps(payload.config), now_ms, now_ms),
+    )
+    await append_event(
+        db,
+        event_type="settings.updated",
+        host_id=None,
+        source="dashboard",
+        summary=f"Notification channel created: {payload.name}",
+        detail={"channel_id": channel_id, "channel_type": payload.channel_type},
+        actor="operator",
+    )
+    await db.commit()
+    return {"id": channel_id, "channel_type": payload.channel_type,
+            "name": payload.name, "enabled": payload.enabled,
+            "config": _mask_notification_config(payload.config),
+            "created_at": now_ms}
+
+
+@app.patch("/api/v2/notification-channels/{channel_id}")
+async def update_notification_channel(
+    payload: NotificationChannelUpdate,
+    channel_id: str = PathParam(...),
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Update a channel without exposing or requiring unchanged secret values."""
+    require_dashboard_token(x_dashboard_token)
+    import json
+
+    cursor = await db.execute(
+        "SELECT id, channel_type, name, enabled, config, created_at FROM notification_channels WHERE id=?",
+        (channel_id,),
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Notification channel not found")
+
+    config = json.loads(row["config"] or "{}")
+    if payload.config is not None:
+        config.update(payload.config)
+    name = payload.name if payload.name is not None else row["name"]
+    enabled = payload.enabled if payload.enabled is not None else bool(row["enabled"])
+    now_ms = int(time.time() * 1000)
+    await db.execute(
+        "UPDATE notification_channels SET name=?, enabled=?, config=?, updated_at=? WHERE id=?",
+        (name, 1 if enabled else 0, json.dumps(config), now_ms, channel_id),
+    )
+    await append_event(
+        db,
+        event_type="settings.updated",
+        host_id=None,
+        source="dashboard",
+        summary=f"Notification channel updated: {name}",
+        detail={"channel_id": channel_id, "channel_type": row["channel_type"]},
+        actor="operator",
+    )
+    await db.commit()
+    return {
+        "id": channel_id,
+        "channel_type": row["channel_type"],
+        "name": name,
+        "enabled": enabled,
+        "config": _mask_notification_config(config),
+        "created_at": row["created_at"],
+        "updated_at": now_ms,
+    }
+
+
+def _send_test_email(config: dict[str, Any]) -> None:
+    import smtplib
+    from email.message import EmailMessage
+
+    smtp_host = str(config.get("smtp_host", "")).strip()
+    sender = str(config.get("from_email", "")).strip()
+    recipient = str(config.get("to_email", "")).strip()
+    if not smtp_host or not sender or not recipient:
+        raise ValueError("SMTP host, sender, and recipient must be configured")
+
+    port = int(config.get("smtp_port", 587))
+    message = EmailMessage()
+    message["Subject"] = "NetPulse test notification"
+    message["From"] = sender
+    message["To"] = recipient
+    message.set_content("This is a test notification from NetPulse.")
+
+    with smtplib.SMTP(smtp_host, port, timeout=5) as smtp:
+        if config.get("use_tls", True):
+            smtp.starttls()
+        username = str(config.get("username", "")).strip()
+        password = config.get("password")
+        if username:
+            if not password:
+                raise ValueError("SMTP password is required when a username is configured")
+            smtp.login(username, str(password))
+        smtp.send_message(message)
+
+
+@app.post("/api/v2/notification-channels/{channel_id}/test")
+async def test_notification_channel(
+    channel_id: str = PathParam(...),
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Deliver a test notification and persist the actual delivery outcome."""
+    require_dashboard_token(x_dashboard_token)
+    import json
+    import smtplib
+    from urllib.parse import urlparse
+
+    cursor = await db.execute(
+        "SELECT id, channel_type, name, enabled, config FROM notification_channels WHERE id=?",
+        (channel_id,)
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Notification channel not found")
+
+    channel_type = row["channel_type"]
+    cfg = json.loads(row["config"] or "{}")
+
+    now_ms = int(time.time() * 1000)
+    result = "failure"
+    error = None
+
+    if not row["enabled"]:
+        error = "Notification channel is disabled"
+    elif channel_type == "webhook":
+        url = cfg.get("url")
+        if not url:
+            error = "No webhook URL configured"
+        else:
+            parsed_url = urlparse(str(url))
+            if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+                error = "Webhook URL must be an absolute HTTP or HTTPS URL"
+            else:
+                import aiohttp
+                payload_data = {
+                    "event": "test",
+                    "source": "netpulse",
+                    "message": "NetPulse test notification",
+                    "timestamp": now_ms,
+                }
+                headers = {}
+                if cfg.get("token"):
+                    headers["Authorization"] = f"Bearer {cfg['token']}"
+                try:
+                    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+                        async with session.post(str(url), json=payload_data, headers=headers) as resp:
+                            if resp.status < 300:
+                                result = "success"
+                            else:
+                                error = f"HTTP {resp.status}"
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    error = f"Webhook delivery failed: {type(exc).__name__}"
+    elif channel_type == "in_app":
+        result = "success"
+    elif channel_type == "email":
+        try:
+            await asyncio.to_thread(_send_test_email, cfg)
+            result = "success"
+        except (OSError, smtplib.SMTPException, ValueError) as exc:
+            if isinstance(exc, ValueError) and str(exc).startswith("SMTP "):
+                error = str(exc)
+            else:
+                error = f"SMTP delivery failed: {type(exc).__name__}"
+    else:
+        error = f"Unsupported notification channel type: {channel_type}"
+
+    await db.execute(
+        "UPDATE notification_channels SET last_test_at=?, last_test_result=?, last_test_error=?, updated_at=? WHERE id=?",
+        (now_ms, result, error, now_ms, channel_id),
+    )
+    await append_event(
+        db,
+        event_type="notification.delivery.success" if result == "success" else "notification.delivery.failure",
+        severity="info" if result == "success" else "warning",
+        source="dashboard",
+        summary=f"Test notification {result} for {row['name']}",
+        detail={"channel_id": channel_id, "channel_type": channel_type, "error": error},
+        actor="operator",
+    )
+    await db.commit()
+    return {
+        "channel_id": channel_id,
+        "channel_type": channel_type,
+        "result": result,
+        "error": error,
+        "tested_at": now_ms,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Runbooks API (read-only catalog)
+# ---------------------------------------------------------------------------
+
+RUNBOOKS: list[dict] = [
+    {
+        "id": "rb-internet-unavailable",
+        "title": "Internet Unavailable",
+        "description": "Host cannot reach the internet.",
+        "symptoms": ["Internet connectivity probe failing", "Users unable to browse", "External service timeouts"],
+        "required_checks": ["net.gateway_reach", "net.dns_resolution", "net.internet"],
+        "steps": [
+            "1. Run net.gateway_reach — verify default gateway is reachable.",
+            "2. If gateway fails: check IP config, subnet mask, VLAN, switch port.",
+            "3. If gateway OK: run net.dns_resolution — verify DNS resolves external names.",
+            "4. If DNS fails: check DNS server config and resolver connectivity.",
+            "5. If DNS OK: run net.internet — verify TCP/443 to 1.1.1.1 succeeds.",
+            "6. If internet fails despite gateway+DNS: check firewall/proxy rules for outbound traffic.",
+        ],
+        "expected_outputs": [
+            "Gateway probe target, interface IP, result, and sample timestamps from the agent.",
+            "DNS query name, resolution outcome, failure type, and resolver-address reporting status.",
+            "Configured TCP probe endpoint, connection outcome, and measurement timestamp.",
+        ],
+        "decision_rules": [
+            "gateway_fail → Fix local network first",
+            "gateway_ok + dns_fail → DNS misconfiguration",
+            "gateway_ok + dns_ok + internet_fail → Firewall/proxy blocking",
+        ],
+        "remediation": "Correct IP/gateway/DNS config or adjust firewall rules. Do not automatically change network configuration.",
+        "warnings": ["Do not disable firewall rules without change approval."],
+    },
+    {
+        "id": "rb-dns-failure",
+        "title": "DNS Failure",
+        "description": "DNS resolution is failing or unreliable.",
+        "symptoms": ["net.dns_resolution warning or failure", "Name resolution errors in applications"],
+        "required_checks": ["net.gateway_reach", "net.dns_config", "net.dns_resolution"],
+        "steps": [
+            "1. Confirm gateway is reachable (net.gateway_reach).",
+            "2. Check DNS server address in network config.",
+            "3. Test specific DNS query from agent host.",
+            "4. Verify DNS server is not blocked by firewall.",
+            "5. Check alternative DNS server if primary is unavailable.",
+        ],
+        "expected_outputs": [
+            "Gateway probe result and the interface used for the probe.",
+            "DNS query name, resolution success or failure type, resolved addresses, and sample time.",
+            "Resolver addresses only when the agent reports them; otherwise the configuration check is unavailable.",
+        ],
+        "decision_rules": [
+            "gateway_fail → Resolve gateway issue first",
+            "gateway_ok + dns_config_missing → Set DNS server",
+            "gateway_ok + dns_ok_config + dns_fail → DNS server unreachable",
+        ],
+        "remediation": "Set correct DNS server in network adapter configuration.",
+        "warnings": ["Changing DNS may affect other services. Test before applying broadly."],
+    },
+    {
+        "id": "rb-high-cpu",
+        "title": "High CPU Usage",
+        "description": "CPU utilization is consistently high.",
+        "symptoms": ["resource.cpu_pressure warning or failure", "System sluggishness"],
+        "required_checks": ["resource.cpu_pressure", "resource.top_cpu_procs"],
+        "steps": [
+            "1. Run resource.cpu_pressure — check average and max CPU.",
+            "2. Run resource.top_cpu_procs — identify highest CPU consumers.",
+            "3. Determine if high CPU is expected (batch job, antivirus scan, etc.).",
+            "4. If unexpected: identify the process and investigate root cause.",
+        ],
+        "expected_outputs": [
+            "Measured host CPU samples and the time window used for the pressure assessment.",
+            "Process names, PIDs, and CPU values from the latest available agent process snapshot.",
+            "An unavailable result when required measurements or process snapshots are missing.",
+        ],
+        "decision_rules": [
+            "cpu > 80% average → Warning, investigate",
+            "cpu > 95% average → Critical, immediate action",
+            "single process > 50% → Investigate that process",
+        ],
+        "remediation": "Contact application owner for runaway processes. Do not terminate processes remotely in Phase 2.",
+        "warnings": ["Do not use Phase 2 to terminate processes. Remote actions are Phase 3."],
+    },
+    {
+        "id": "rb-high-memory",
+        "title": "High Memory Utilization",
+        "description": "Memory utilization is consistently high.",
+        "symptoms": ["resource.mem_pressure warning or failure", "Paging/swapping activity"],
+        "required_checks": ["resource.mem_pressure", "resource.top_mem_procs"],
+        "steps": [
+            "1. Run resource.mem_pressure — check average memory utilization.",
+            "2. Run resource.top_mem_procs — identify top memory consumers.",
+            "3. Check if swap is in use (mem.swap.used metric).",
+            "4. Determine if memory usage is expected or growing (leak pattern).",
+        ],
+        "expected_outputs": [
+            "Measured host memory utilization samples and their collection timestamps.",
+            "Process names, PIDs, and memory values from the latest available agent process snapshot.",
+            "Swap usage only when the agent has reported that metric.",
+        ],
+        "decision_rules": [
+            "mem > 80% → Warning",
+            "mem > 95% → Critical",
+            "swap > 0 → Active paging, performance impact expected",
+        ],
+        "remediation": "Engage application owner. Consider increasing RAM or reducing concurrent workload.",
+        "warnings": ["Do not terminate processes remotely in Phase 2."],
+    },
+    {
+        "id": "rb-low-disk",
+        "title": "Low Disk Space",
+        "description": "One or more disk partitions are running low on free space.",
+        "symptoms": ["resource.disk_capacity warning or failure", "Application errors writing files"],
+        "required_checks": ["resource.disk_capacity", "resource.disk_free"],
+        "steps": [
+            "1. Run resource.disk_capacity — identify which partitions are affected.",
+            "2. Check free bytes per partition.",
+            "3. Identify large files or directories consuming space.",
+            "4. Determine if log rotation is configured.",
+            "5. Clean up temp files or extend volume.",
+        ],
+        "expected_outputs": [
+            "Partition or mountpoint, capacity, free bytes, and utilization reported by the host agent.",
+            "A distinct result for each reported volume; missing partition evidence is not treated as healthy.",
+        ],
+        "decision_rules": [
+            "used > 80% → Warning, monitor",
+            "used > 90% → Critical, action required",
+            "free < 1 GB → Critical",
+        ],
+        "remediation": "Delete unnecessary files, configure log rotation, or extend disk volume.",
+        "warnings": ["Do not automatically delete files in Phase 2. Manual cleanup required."],
+    },
+    {
+        "id": "rb-host-not-responding",
+        "title": "Host Not Responding",
+        "description": "Host has gone offline or is not sending heartbeats.",
+        "symptoms": ["Host status = offline", "No recent metrics", "Heartbeat timeout alert"],
+        "required_checks": ["net.interface_status", "net.gateway_reach"],
+        "steps": [
+            "1. Check host status in fleet view.",
+            "2. Verify last seen timestamp.",
+            "3. Check for heartbeat_missed alerts.",
+            "4. Try to ping host from monitoring server.",
+            "5. Check physical power and network cable.",
+            "6. Check agent service status on host.",
+        ],
+        "expected_outputs": [
+            "Last heartbeat time, current host status, and any matching heartbeat alert.",
+            "Current network checks only when the agent has submitted sufficiently recent probe samples.",
+            "An explicit unavailable result when a host is offline and cannot provide current measurements.",
+        ],
+        "decision_rules": [
+            "last_seen < 5 min → Stale, monitor",
+            "last_seen > 5 min → Offline, investigate",
+            "no heartbeat ever → Enrollment issue",
+        ],
+        "remediation": "After confirming power and network access, have an authorized administrator inspect the host and agent service locally.",
+        "warnings": ["Do not assume host is failed until physical checks are complete.", "When heartbeats are missing, current remote network checks may be unavailable; this runbook does not restart services remotely."],
+    },
+    {
+        "id": "rb-packet-loss",
+        "title": "Network Packet Loss",
+        "description": "Probe packet loss is elevated.",
+        "symptoms": ["net.packet_loss warning or failure", "Application timeouts", "Degraded performance"],
+        "required_checks": ["net.packet_loss", "net.latency_jitter", "net.gateway_reach"],
+        "steps": [
+            "1. Run net.packet_loss — confirm loss percentage.",
+            "2. Run net.latency_jitter — check for correlated latency spikes.",
+            "3. Repeat probes to distinguish transient from persistent loss.",
+            "4. Check physical cable, switch port, Wi-Fi signal.",
+            "5. Compare with other hosts on same segment.",
+        ],
+        "expected_outputs": [
+            "Sent and lost probe counts with the measured packet-loss percentage.",
+            "Latency and jitter values with sample timestamps for the same host.",
+            "An unavailable result when recent agent probe samples are absent.",
+        ],
+        "decision_rules": [
+            "loss < 1% → Normal",
+            "loss 1-5% → Warning, investigate",
+            "loss > 5% → Critical, link degraded",
+        ],
+        "remediation": "Replace cable, check switch port error counters, improve Wi-Fi signal, or investigate congestion.",
+        "warnings": ["Single probe failures may be ICMP filtering, not actual packet loss."],
+    },
+]
+
+
+@app.get("/api/v2/runbooks")
+async def list_runbooks(
+    x_dashboard_token: str | None = Header(default=None),
+) -> list[dict[str, Any]]:
+    """Return the runbook catalog."""
+    require_dashboard_token(x_dashboard_token)
+    return RUNBOOKS
+
+
+@app.get("/api/v2/runbooks/{runbook_id}")
+async def get_runbook(
+    runbook_id: str = PathParam(...),
+    x_dashboard_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Return a specific runbook by ID."""
+    require_dashboard_token(x_dashboard_token)
+    for rb in RUNBOOKS:
+        if rb["id"] == runbook_id:
+            return rb
+    raise HTTPException(status_code=404, detail="Runbook not found")
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Agent management API
+# ---------------------------------------------------------------------------
+
+@app.get("/api/v2/agents")
+async def list_agents(
+    x_dashboard_token: str | None = Header(default=None),
+    db=Depends(get_db),
+) -> list[dict[str, Any]]:
+    """Return registered agents with their last seen and capability info."""
+    require_dashboard_token(x_dashboard_token)
+    cursor = await db.execute(
+        "SELECT h.host_id, h.hostname, h.status, h.last_seen, h.last_ip, "
+        "h.first_seen, h.created_at, "
+        "i.os_name, i.os_version, i.os_arch, i.cpu_model, i.cpu_cores, i.total_mem_bytes "
+        "FROM hosts h LEFT JOIN host_inventory i ON h.host_id=i.host_id "
+        "ORDER BY h.last_seen DESC NULLS LAST"
+    )
+    rows = await cursor.fetchall()
+    result = []
+    for row in rows:
+        d = dict(row)
+        # Count how many collectors seem active based on recent metric variety
+        now_ms = int(time.time() * 1000)
+        since = now_ms - 5 * 60 * 1000  # 5 minutes
+        mc = await db.execute(
+            "SELECT COUNT(DISTINCT metric_id) FROM metrics WHERE host_id=? AND timestamp >= ?",
+            (row["host_id"], since)
+        )
+        mc_row = await mc.fetchone()
+        d["active_metric_types"] = mc_row[0] if mc_row else 0
+        capabilities_cursor = await db.execute(
+            "SELECT DISTINCT metric_id FROM metrics WHERE host_id=? AND timestamp>=? ORDER BY metric_id",
+            (row["host_id"], since),
+        )
+        d["observed_metric_types"] = [
+            capability["metric_id"] for capability in await capabilities_cursor.fetchall()
+        ]
+        d["agent_version"] = None
+        d["configuration_status"] = "per-agent policy sync is not reported"
+        result.append(d)
+    return result

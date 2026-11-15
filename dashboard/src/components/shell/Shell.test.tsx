@@ -20,6 +20,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 vi.mock('../../data/api/client', () => ({
   liveDataSource: {
     alertSummary: vi.fn(),
+    getSettings: vi.fn(),
   },
 }));
 
@@ -71,6 +72,7 @@ beforeEach(() => {
     by_status: {},
     by_severity: {},
   });
+  vi.mocked(liveDataSource.getSettings).mockResolvedValue({});
 });
 
 afterEach(() => {

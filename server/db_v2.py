@@ -6,12 +6,16 @@ Timestamps are stored as UTC epoch milliseconds (integer).
 # Schema version history
 # v5: initial Phase 1.5 release
 # v6: alert_rules.metric_id made nullable (required for heartbeat/event-based rules)
+# v7: Phase 2 — subnet_interfaces, diagnostic_runs, diagnostic_results,
+#     settings, notification_channels; interface_inventory gains prefix_len/netmask;
+#     subnets gains discovery_source/gateway/discovered_at columns
+# v8: retain per-IP subnet membership, last discovery time, and adapter discovery policy
 
 import aiosqlite
 import time
 from pathlib import Path
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -65,6 +69,10 @@ CREATE TABLE IF NOT EXISTS subnets (
     name TEXT NOT NULL,
     cidr TEXT NOT NULL UNIQUE,
     description TEXT,
+    discovery_source TEXT NOT NULL DEFAULT 'manual',  -- 'manual' | 'auto'
+    gateway TEXT,                                       -- default gateway for this subnet
+    discovered_at INTEGER,                              -- epoch ms when first auto-discovered
+    last_discovered_at INTEGER,                         -- epoch ms of most recent discovery
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -195,6 +203,11 @@ CREATE TABLE IF NOT EXISTS interface_inventory (
     interface_type TEXT NOT NULL,
     mac_address TEXT,
     ip_addresses TEXT NOT NULL DEFAULT '[]',
+    -- Phase 2: prefix lengths and netmasks for subnet CIDR calculation
+    prefix_lengths TEXT NOT NULL DEFAULT '[]',   -- JSON list of ints, one per ip_addresses entry
+    netmasks TEXT NOT NULL DEFAULT '[]',          -- JSON list of dotted-decimal, one per entry
+    adapter_class TEXT NOT NULL DEFAULT 'unknown',
+    subnet_discovery_enabled INTEGER,
     mtu INTEGER,
     is_virtual INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
@@ -203,6 +216,21 @@ CREATE TABLE IF NOT EXISTS interface_inventory (
 );
 
 CREATE INDEX IF NOT EXISTS idx_interface_inventory_host_name ON interface_inventory(host_id, interface_name);
+
+-- Subnet <-> interface membership (many-to-many, auto-discovered)
+CREATE TABLE IF NOT EXISTS subnet_interfaces (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subnet_id TEXT NOT NULL,
+    host_id TEXT NOT NULL,
+    interface_name TEXT NOT NULL,
+    ip_address TEXT NOT NULL,
+    discovered_at INTEGER NOT NULL,
+    FOREIGN KEY(subnet_id) REFERENCES subnets(id) ON DELETE CASCADE,
+    FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE,
+    UNIQUE(subnet_id, host_id, interface_name, ip_address)
+);
+CREATE INDEX IF NOT EXISTS idx_subnet_interfaces_subnet ON subnet_interfaces(subnet_id);
+CREATE INDEX IF NOT EXISTS idx_subnet_interfaces_host ON subnet_interfaces(host_id);
 
 -- Disk partition inventory
 CREATE TABLE IF NOT EXISTS disk_partitions (
@@ -374,7 +402,7 @@ CREATE TABLE IF NOT EXISTS agent_collector_state (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_collector_state_host ON agent_collector_state(host_id);
 
--- Diagnostics
+-- Diagnostics (legacy single-check records — preserved for backwards compat)
 CREATE TABLE IF NOT EXISTS diagnostics (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     host_id TEXT NOT NULL,
@@ -386,6 +414,69 @@ CREATE TABLE IF NOT EXISTS diagnostics (
     FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_diagnostics_host_ts ON diagnostics(host_id, timestamp);
+
+-- Phase 2: Diagnostic runs (one per "run diagnostics" action)
+CREATE TABLE IF NOT EXISTS diagnostic_runs (
+    id TEXT PRIMARY KEY,                              -- uuid
+    host_id TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'full',            -- 'network'|'resource'|'windows'|'full'
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending','running','completed','failed')),
+    started_at INTEGER NOT NULL,
+    completed_at INTEGER,
+    operator TEXT,                                    -- who triggered it
+    FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_diagnostic_runs_host ON diagnostic_runs(host_id, started_at);
+
+-- Phase 2: Individual check results within a run
+CREATE TABLE IF NOT EXISTS diagnostic_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    host_id TEXT NOT NULL,
+    check_id TEXT NOT NULL,          -- e.g. 'net.gateway_reach', 'resource.cpu_pressure'
+    check_type TEXT NOT NULL,        -- 'network'|'resource'|'windows'
+    check_name TEXT NOT NULL,        -- human-readable label
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending','running','pass','warning','failure','unavailable')),
+    started_at INTEGER,
+    completed_at INTEGER,
+    duration_ms INTEGER,
+    result_value REAL,               -- numeric result if applicable
+    result_unit TEXT,                -- unit string
+    evidence TEXT,                   -- JSON: raw output / measured values
+    explanation TEXT,                -- human-readable explanation
+    recommendation TEXT,             -- remediation suggestion
+    error_detail TEXT,               -- error message if status=failure/unavailable
+    FOREIGN KEY(run_id) REFERENCES diagnostic_runs(id) ON DELETE CASCADE,
+    FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_diagnostic_results_run ON diagnostic_results(run_id);
+CREATE INDEX IF NOT EXISTS idx_diagnostic_results_host ON diagnostic_results(host_id, completed_at);
+
+-- Phase 2: Settings store (key/value with category)
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    category TEXT NOT NULL DEFAULT 'general',
+    value TEXT NOT NULL,              -- JSON-encoded value
+    updated_at INTEGER NOT NULL,
+    updated_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_settings_category ON settings(category);
+
+-- Phase 2: Notification channels configuration
+CREATE TABLE IF NOT EXISTS notification_channels (
+    id TEXT PRIMARY KEY,
+    channel_type TEXT NOT NULL,       -- 'email'|'webhook'|'in_app'
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    config TEXT NOT NULL DEFAULT '{}', -- JSON (secrets masked in GET responses)
+    last_test_at INTEGER,
+    last_test_result TEXT,            -- 'success'|'failure'|null
+    last_test_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 
 -- Ingest batches
 CREATE TABLE IF NOT EXISTS ingest_batches (
@@ -570,6 +661,154 @@ async def initialize(db_path: str) -> None:
                 await db.execute(index_sql)
             except Exception:
                 pass  # Index already exists or partial-index not supported
+
+        # Phase 2 additive column migrations
+        phase2_col_migrations = {
+            "subnets": {
+                "discovery_source": "TEXT NOT NULL DEFAULT 'manual'",
+                "gateway": "TEXT",
+                "discovered_at": "INTEGER",
+                "last_discovered_at": "INTEGER",
+            },
+            "interface_inventory": {
+                "prefix_lengths": "TEXT NOT NULL DEFAULT '[]'",
+                "netmasks": "TEXT NOT NULL DEFAULT '[]'",
+                "adapter_class": "TEXT NOT NULL DEFAULT 'unknown'",
+                "subnet_discovery_enabled": "INTEGER",
+            },
+        }
+        for table_name, columns in phase2_col_migrations.items():
+            cursor = await db.execute(f"PRAGMA table_info({table_name})")
+            existing = {row[1] for row in await cursor.fetchall()}
+            for column_name, column_sql in columns.items():
+                if column_name not in existing:
+                    await db.execute(
+                        f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_sql}"
+                    )
+
+        await db.execute(
+            "UPDATE subnets SET last_discovered_at=discovered_at "
+            "WHERE last_discovered_at IS NULL AND discovery_source='auto'"
+        )
+
+        # Create Phase 2 tables if they don't exist yet (idempotent)
+        phase2_tables = [
+            """CREATE TABLE IF NOT EXISTS subnet_interfaces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subnet_id TEXT NOT NULL,
+                host_id TEXT NOT NULL,
+                interface_name TEXT NOT NULL,
+                ip_address TEXT NOT NULL,
+                discovered_at INTEGER NOT NULL,
+                FOREIGN KEY(subnet_id) REFERENCES subnets(id) ON DELETE CASCADE,
+                FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE,
+                UNIQUE(subnet_id, host_id, interface_name, ip_address)
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_subnet_interfaces_subnet ON subnet_interfaces(subnet_id)",
+            "CREATE INDEX IF NOT EXISTS idx_subnet_interfaces_host ON subnet_interfaces(host_id)",
+            """CREATE TABLE IF NOT EXISTS diagnostic_runs (
+                id TEXT PRIMARY KEY,
+                host_id TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'full',
+                status TEXT NOT NULL DEFAULT 'pending',
+                started_at INTEGER NOT NULL,
+                completed_at INTEGER,
+                operator TEXT,
+                FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_diagnostic_runs_host ON diagnostic_runs(host_id, started_at)",
+            """CREATE TABLE IF NOT EXISTS diagnostic_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                host_id TEXT NOT NULL,
+                check_id TEXT NOT NULL,
+                check_type TEXT NOT NULL,
+                check_name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                started_at INTEGER,
+                completed_at INTEGER,
+                duration_ms INTEGER,
+                result_value REAL,
+                result_unit TEXT,
+                evidence TEXT,
+                explanation TEXT,
+                recommendation TEXT,
+                error_detail TEXT,
+                FOREIGN KEY(run_id) REFERENCES diagnostic_runs(id) ON DELETE CASCADE,
+                FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_diagnostic_results_run ON diagnostic_results(run_id)",
+            "CREATE INDEX IF NOT EXISTS idx_diagnostic_results_host ON diagnostic_results(host_id, completed_at)",
+            """CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                category TEXT NOT NULL DEFAULT 'general',
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                updated_by TEXT
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_settings_category ON settings(category)",
+            """CREATE TABLE IF NOT EXISTS notification_channels (
+                id TEXT PRIMARY KEY,
+                channel_type TEXT NOT NULL,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                config TEXT NOT NULL DEFAULT '{}',
+                last_test_at INTEGER,
+                last_test_result TEXT,
+                last_test_error TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )""",
+        ]
+        for sql in phase2_tables:
+            try:
+                await db.execute(sql)
+            except Exception:
+                pass  # Table already exists or index already exists
+
+        # Earlier Phase 2 builds keyed memberships only by interface, losing
+        # additional addresses on that same interface/subnet. Rebuild additively
+        # while preserving every existing membership row and its primary key.
+        cursor = await db.execute("PRAGMA index_list(subnet_interfaces)")
+        unique_indexes = [row[1] for row in await cursor.fetchall() if row[2]]
+        membership_unique_columns: set[str] = set()
+        for index_name in unique_indexes:
+            cursor = await db.execute(f'PRAGMA index_info("{index_name}")')
+            columns = {row[2] for row in await cursor.fetchall()}
+            if {"subnet_id", "host_id", "interface_name"}.issubset(columns):
+                membership_unique_columns = columns
+                break
+        required_membership_key = {
+            "subnet_id", "host_id", "interface_name", "ip_address",
+        }
+        if membership_unique_columns != required_membership_key:
+            await db.execute(
+                """CREATE TABLE subnet_interfaces_v8 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    subnet_id TEXT NOT NULL,
+                    host_id TEXT NOT NULL,
+                    interface_name TEXT NOT NULL,
+                    ip_address TEXT NOT NULL,
+                    discovered_at INTEGER NOT NULL,
+                    FOREIGN KEY(subnet_id) REFERENCES subnets(id) ON DELETE CASCADE,
+                    FOREIGN KEY(host_id) REFERENCES hosts(host_id) ON DELETE CASCADE,
+                    UNIQUE(subnet_id, host_id, interface_name, ip_address)
+                )"""
+            )
+            await db.execute(
+                """INSERT OR IGNORE INTO subnet_interfaces_v8
+                   (id, subnet_id, host_id, interface_name, ip_address, discovered_at)
+                   SELECT id, subnet_id, host_id, interface_name, ip_address, discovered_at
+                   FROM subnet_interfaces"""
+            )
+            await db.execute("DROP TABLE subnet_interfaces")
+            await db.execute("ALTER TABLE subnet_interfaces_v8 RENAME TO subnet_interfaces")
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_subnet_interfaces_subnet ON subnet_interfaces(subnet_id)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_subnet_interfaces_host ON subnet_interfaces(host_id)"
+        )
 
         # Keep schema versions as an append-only history. Re-running startup
         # does not duplicate a version record.
