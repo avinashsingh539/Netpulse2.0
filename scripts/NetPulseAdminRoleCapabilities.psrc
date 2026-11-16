@@ -2,52 +2,40 @@
 #
 # Defines the exact set of administrative commands exposed through the
 # NetPulse Restricted Administrator PowerShell (JEA) endpoint. Only functions
-# explicitly listed here are exposed. RestrictedLanguage mode blocks all other
-# PowerShell language features and arbitrary script execution.
+# explicitly listed here are exposed. The session configuration disables
+# interactive language execution.
 
-@RoleDefinition = @{
+@{
 
     GUID = 'a1b2c3d4-e5f6-7890-abcd-ef1234567890'
-    Version = '1.0'
-
-    # ------------------------------------------------------------------
-    # Visible cmdlets — read-only support commands only. Explicitly listed;
-    # no wildcards.
-    # ------------------------------------------------------------------
+    # Helper cmdlets used by the explicitly listed NetPulse functions.
     VisibleCmdlets = @(
-        @{ Name = 'Get-ComputerInfo'; Parameters = @{ Property = @('OsName','OsVersion','OsHardwareAbstractionLayer','WindowsProductName','WindowsVersion','CsName','CsProcessors','CsTotalPhysicalMemory','BiosSerialNumber','BiosVersion','OsArchitecture') } }
-        @{ Name = 'Get-NetAdapter'; Parameters = @{ Name = @('*') } }
-        @{ Name = 'Get-NetIPConfiguration' }
-        @{ Name = 'Get-NetIPAddress'; Parameters = @{ AddressFamily = @('IPv4','IPv6') } }
-        @{ Name = 'Get-NetConnectionProfile' }
-        @{ Name = 'Get-NetRoute' }
-        @{ Name = 'Get-DnsClientServerAddress' }
-        @{ Name = 'Get-WinUser'; Parameters = @{} }
-        @{ Name = 'Get-LocalUser'; Parameters = @{} }
-        @{ Name = 'Get-WinEvent'; Parameters = @{ LogName = @('System','Application','Windows PowerShell','Microsoft-Windows-PowerShell/Operational'); MaxEvents = @(1..1000) } }
-        @{ Name = 'Get-Process'; Parameters = @{ Name = @('*'); Id = @([int[]]) } }
-        @{ Name = 'Get-Process'; Parameters = @{} }
-        @{ Name = 'Get-CimInstance'; Parameters = @{ ClassName = @('Win32_Process'); Property = @('ProcessId','Name','CreationDate','CommandLine','ExecutablePath','ParentProcessId','WorkingSetSize','Priority','SessionId','UserModeTime','KernelModeTime') } }
-        @{ Name = 'Get-Service'; Parameters = @{ Name = @('*'); DisplayName = @('*') } }
-        @{ Name = 'Get-Service'; Parameters = @{} }
-        @{ Name = 'Get-CimInstance'; Parameters = @{ ClassName = @('Win32_Service'); Property = @('Name','DisplayName','State','StartMode','Started','ProcessId','ServiceType','SystemName','PathName','Description') } }
-        @{ Name = 'Get-Command'; Parameters = @{ Name = @('*'); CommandType = @('Function','Cmdlet') } }
-        @{ Name = 'Get-Help'; Parameters = @{} }
-        @{ Name = 'Get-Member'; Parameters = @{} }
-        @{ Name = 'Select-Object'; Parameters = @{ Property = @('*'); ExpandProperty = @('*') } }
-        @{ Name = 'Where-Object'; Parameters = @{} }
-        @{ Name = 'Sort-Object'; Parameters = @{} }
-        @{ Name = 'Format-List'; Parameters = @{} }
-        @{ Name = 'Format-Table'; Parameters = @{} }
-        @{ Name = 'ConvertTo-Json'; Parameters = @{} }
-        @{ Name = 'Measure-Object'; Parameters = @{} }
-        @{ Name = 'Write-Output'; Parameters = @{} }
-        @{ Name = 'Write-Verbose'; Parameters = @{} }
+        'Get-ComputerInfo',
+        'Get-NetAdapter',
+        'Get-NetIPConfiguration',
+        'Get-NetIPAddress',
+        'Get-NetConnectionProfile',
+        'Get-NetRoute',
+        'Get-DnsClientServerAddress',
+        'Get-LocalUser',
+        'Get-WinEvent',
+        'Get-Process',
+        'Get-CimInstance',
+        'Get-Service',
+        'Get-Command',
+        'Get-Help',
+        'Get-Member',
+        'Select-Object',
+        'Where-Object',
+        'Sort-Object',
+        'Format-List',
+        'Format-Table',
+        'ConvertTo-Json',
+        'Measure-Object',
+        'Write-Output',
+        'Write-Verbose'
     )
 
-    # ------------------------------------------------------------------
-    # Visible functions — the NetPulse administrative functions.
-    # ------------------------------------------------------------------
     VisibleFunctions = @(
         'Get-NetPulseComputerInfo',
         'Get-NetPulseNetworkInfo',
@@ -63,19 +51,23 @@
         'Restart-NetPulseComputer',
         'Shutdown-NetPulseComputer',
         'Get-NetPulseSessionInfo',
-        'Cancel-NetPulsePowerOperation',
+        'Cancel-NetPulsePowerOperation'
     )
 
     # ------------------------------------------------------------------
+    # Visible functions — the NetPulse administrative functions.
+    # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
     # Functions to export — actual implementations.
     # ------------------------------------------------------------------
-    FunctionsToExport = @{
+    FunctionDefinitions = @(
 
         # ==================================================================
         # SYSTEM INFORMATION
         # ==================================================================
 
-        Get-NetPulseComputerInfo = @{
+        @{
+            Name = 'Get-NetPulseComputerInfo'
             ScriptBlock = {
                 $ci = Get-ComputerInfo -Property OsName,OsVersion,OsHardwareAbstractionLayer,WindowsProductName,WindowsVersion,CsName,CsProcessors,CsTotalPhysicalMemory,BiosSerialNumber,BiosVersion,OsArchitecture
                 $ci | Select-Object OsName,OsVersion,OsHardwareAbstractionLayer,WindowsProductName,WindowsVersion,CsName,CsProcessors,CsTotalPhysicalMemory,BiosSerialNumber,BiosVersion,OsArchitecture |
@@ -83,7 +75,8 @@
             }
         }
 
-        Get-NetPulseNetworkInfo = @{
+        @{
+            Name = 'Get-NetPulseNetworkInfo'
             ScriptBlock = {
                 $adapters = Get-NetAdapter | Select-Object Name,InterfaceDescription,InterfaceIndex,Status,LinkSpeed,MacAddress,ReceiveLinkSpeed,TransmitLinkSpeed |
                     ConvertTo-Json -Depth 3
@@ -95,7 +88,8 @@
             }
         }
 
-        Get-NetPulseOperatingSystemInfo = @{
+        @{
+            Name = 'Get-NetPulseOperatingSystemInfo'
             ScriptBlock = {
                 $os = Get-CimInstance -ClassName Win32_OperatingSystem |
                     Select-Object Name,Caption,Version,BuildNumber,OSArchitecture,RegisteredUser,SystemDirectory,TotalVisibleMemorySize,FreePhysicalMemory,LastBootUpTime,LocalDateTime,TimeZone |
@@ -111,7 +105,8 @@
         # PROCESS MANAGEMENT
         # ==================================================================
 
-        Get-NetPulseProcesses = @{
+        @{
+            Name = 'Get-NetPulseProcesses'
             ScriptBlock = {
                 $processes = Get-CimInstance -ClassName Win32_Process |
                     Select-Object ProcessId,Name,CreationDate,CommandLine,ExecutablePath,ParentProcessId,WorkingSetSize,Priority,SessionId |
@@ -121,7 +116,8 @@
             }
         }
 
-        Get-NetPulseProcessDetails = @{
+        @{
+            Name = 'Get-NetPulseProcessDetails'
             ScriptBlock = {
                 param([int] $ProcessId)
                 if (-not $ProcessId -or $ProcessId -le 0) {
@@ -134,7 +130,8 @@
             }
         }
 
-        Stop-NetPulseProcess = @{
+        @{
+            Name = 'Stop-NetPulseProcess'
             ScriptBlock = {
                 param(
                     [int] $ProcessId,
@@ -196,7 +193,8 @@
         # WINDOWS SERVICES
         # ==================================================================
 
-        Get-NetPulseServices = @{
+        @{
+            Name = 'Get-NetPulseServices'
             ScriptBlock = {
                 $services = Get-CimInstance -ClassName Win32_Service |
                     Select-Object Name,DisplayName,State,StartMode,Started,ProcessId,ServiceType,SystemName,PathName,Description |
@@ -206,7 +204,8 @@
             }
         }
 
-        Get-NetPulseServiceDetails = @{
+        @{
+            Name = 'Get-NetPulseServiceDetails'
             ScriptBlock = {
                 param([string] $ServiceName)
                 if ([string]::IsNullOrWhiteSpace($ServiceName)) {
@@ -222,7 +221,8 @@
             }
         }
 
-        Start-NetPulseService = @{
+        @{
+            Name = 'Start-NetPulseService'
             ScriptBlock = {
                 param([string] $ServiceName)
                 if ([string]::IsNullOrWhiteSpace($ServiceName)) {
@@ -241,7 +241,8 @@
             }
         }
 
-        Stop-NetPulseService = @{
+        @{
+            Name = 'Stop-NetPulseService'
             ScriptBlock = {
                 param([string] $ServiceName)
                 if ([string]::IsNullOrWhiteSpace($ServiceName)) {
@@ -260,7 +261,8 @@
             }
         }
 
-        Restart-NetPulseService = @{
+        @{
+            Name = 'Restart-NetPulseService'
             ScriptBlock = {
                 param([string] $ServiceName)
                 if ([string]::IsNullOrWhiteSpace($ServiceName)) {
@@ -285,7 +287,8 @@
         # POWER CONTROLS
         # ==================================================================
 
-        Restart-NetPulseComputer = @{
+        @{
+            Name = 'Restart-NetPulseComputer'
             ScriptBlock = {
                 param([switch] $Force)
                 $countdown = 60
@@ -297,7 +300,8 @@
             }
         }
 
-        Shutdown-NetPulseComputer = @{
+        @{
+            Name = 'Shutdown-NetPulseComputer'
             ScriptBlock = {
                 param([switch] $Force)
                 $countdown = 60
@@ -313,7 +317,8 @@
         # SESSION MANAGEMENT
         # ==================================================================
 
-        Get-NetPulseSessionInfo = @{
+        @{
+            Name = 'Get-NetPulseSessionInfo'
             ScriptBlock = {
                 @{
                     UserName = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -323,7 +328,8 @@
             }
         }
 
-        Cancel-NetPulsePowerOperation = @{
+        @{
+            Name = 'Cancel-NetPulsePowerOperation'
             ScriptBlock = {
                 try {
                     & shutdown /a
@@ -333,12 +339,8 @@
                 }
             }
         }
-    }
+    )
 
     VisibleAliases = @()
-    VisibleScripts = @()
-    LanguageMode = 'RestrictedLanguage'
-    SessionType = 'Default'
-    EnvironmentVariables = @()
 
 }

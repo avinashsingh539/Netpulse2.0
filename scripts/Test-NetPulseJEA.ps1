@@ -1,212 +1,178 @@
-﻿# Test-NetPulseJEA.ps1 — Local Single-PC JEA Integration Test
-#
-# Verifies the NetPulseAdmin JEA endpoint on the local Windows machine using
-# a localhost PowerShell remoting session.  This test runs entirely on one PC
-# and does not require a second computer.
-#
-# Test 1: Verify WinRM is running.
-# Test 2: Verify NetPulseAdmin is registered.
-# Test 3: Open a JEA session to localhost.
-# Test 4: Display the actual hostname and execution identity.
-# Test 5: List available NetPulse functions.
-# Test 6: Retrieve actual process information (Get-NetPulseProcesses).
-# Test 7: Create a harmless temporary Notepad process and terminate it
-#         using the actual Stop-NetPulseProcess function.
-# Test 8: Verify the temporary Notepad process exited.
-# Test 9: Close the JEA session.
-# Test 10: Report each test as PASS or FAIL.
+# Local single-computer integration tests for the NetPulseAdmin JEA endpoint.
 
 [CmdletBinding()]
 param(
     [string] $EndpointName = 'NetPulseAdmin',
-    [string] $ComputerName = 'localhost',
-    [int] $TimeoutSeconds = 30,
-    [switch] $NoTerminate,  # Set to skip process termination (safe mode)
-    [switch] $NoShutdown,   # Set to skip shutdown/restart tests
-    [string] $Credentials = $env:NETPULSE_JEA_TEST_CREDENTIALS  # Optional for elevated connections
+    [string] $ComputerName = 'localhost'
 )
 
 $ErrorActionPreference = 'Stop'
-$Script:Results = @()
+$script:Results = [System.Collections.Generic.List[object]]::new()
+$script:JeaSession = $null
+$script:TestProcess = $null
+$script:TestProcessCreationTime = $null
+$script:TestProcessStartTime = $null
+$script:TerminationRequested = $false
 
-# ---------------------------------------------------------------------------
-# Helper: record a test result
-# ---------------------------------------------------------------------------
-function Write-TestResult {
-    param([string]$TestName, [bool]$Passed, [string]$Detail)
-    $result = [PSCustomObject]@{
-        Test = $TestName
-        Passed = $Passed
-        Detail = $Detail
-    }
-# ---------------------------------------------------------------------------
-# Step 3: Verify NetPulseAdmin is registered
-# ---------------------------------------------------------------------------
-Write-Host "Test 3: NetPulseAdmin session configuration is registered"
-try {
-    $cfg = Get-PSSessionConfiguration -Name $EndpointName -ErrorAction Stop
-    if (-not $cfg) {
-        throw "Session configuration '$EndpointName' not found."
-    }
-    Write-TestResult -TestName "NetPulseAdmin registered" -Passed $true -Detail "Name: $($cfg.Name), Version: $($cfg.Version)"
-}
-catch {
-    Write-TestResult -TestName "NetPulseAdmin registered" -Passed $false -Detail $_.Exception.Message
-    exit 1
-}
+function Invoke-JEATest {
+    param(
+        [Parameter(Mandatory)][string] $Name,
+        [Parameter(Mandatory)][scriptblock] $Test
+    )
 
-# ---------------------------------------------------------------------------
-# Step 4: Open a JEA session to localhost
-# ---------------------------------------------------------------------------
-Write-Host "Test 4: Opening JEA session to localhost"
-$jeaSession = $null
-try {
-    $jeaSession = New-PSSession -ComputerName $ComputerName -ConfigurationName $EndpointName -Authentication Negotiate -ErrorAction Stop
-    $sessionInfo = Invoke-Command -Session $jeaSession -ScriptBlock {
-        @{
-            HostName = $env:COMPUTERNAME
-            UserName = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-        }
-    }
-    Write-TestResult -TestName "JEA session opened to localhost" -Passed $true -Detail "Host: $($sessionInfo.HostName), User: $($sessionInfo.UserName)"
-}
-catch {
-    Write-TestResult -TestName "JEA session opened to localhost" -Passed $false -Detail $_.Exception.Message
-    exit 1
-}
-
-# ---------------------------------------------------------------------------
-# Step 5: Display the actual hostname and execution identity
-# ---------------------------------------------------------------------------
-Write-Host "Test 5: Display hostname and execution identity"
-try {
-    $info = Invoke-Command -Session $jeaSession -ScriptBlock {
-        Get-NetPulseSessionInfo
-    }
-    Write-Host "  Hostname: $($info.HostName)"
-    Write-Host "  UserName: $($info.UserName)"
-    Write-TestResult -TestName "Hostname and execution identity displayed" -Passed $true -Detail "Host: $($info.HostName), User: $($info.UserName)"
-}
-catch {
-# ---------------------------------------------------------------------------
-# Step 7: Retrieve actual process information (Get-NetPulseProcesses)
-# ---------------------------------------------------------------------------
-Write-Host "Test 7: Retrieve actual process information (Get-NetPulseProcesses)"
-try {
-    $procs = Invoke-Command -Session $jeaSession -ScriptBlock {
-        Get-NetPulseProcesses
-    }
-    if ($procs -is [System.Collections.IEnumerable] -and $procs.Count -gt 0) {
-        Write-Host "  Process count: $($procs.Count)"
-        $first = $procs | Select-Object -First 1
-        Write-Host "  Sample: PID=$($first.ProcessId), Name=$($first.Name), ParentPID=$($first.ParentProcessId)"
-        Write-TestResult -TestName "Get-NetPulseProcesses returns data" -Passed $true -Detail "Count: $($procs.Count)"
-    }
-    else {
-        Write-TestResult -TestName "Get-NetPulseProcesses returns data" -Passed $false -Detail "No processes returned."
-    }
-}
-catch {
-    Write-TestResult -TestName "Get-NetPulseProcesses returns data" -Passed $false -Detail $_.Exception.Message
-}
-    Write-TestResult -TestName "Hostname and execution identity displayed" -Passed $false -Detail $_.Exception.Message
-}
-    $Script:Results += $result
-    Write-Host "  [$($Passed ? 'PASS' : 'FAIL')] $TestName"
-    if ($Detail) { Write-Host "        $Detail" }
-}
-# ---------------------------------------------------------------------------
-# Step 8: Create a harmless temporary Notepad process and terminate it
-# ---------------------------------------------------------------------------
-Write-Host "Test 8: Create and terminate a temporary Notepad process"
-$notepadProc = $null
-if ($NoTerminate) {
-    Write-Host "  Skipped (--NoTerminate passed)."
-    Write-TestResult -TestName "Notepad terminate test" -Passed $false -Detail "Skipped via --NoTerminate"
-}
-else {
     try {
-        # Step 8a: Start a harmless Notepad process
-        $notepadProc = Start-Process -FilePath "notepad.exe" -PassThru -ErrorAction Stop
-        Write-Host "  Notepad launched with PID: $($notepadProc.Id)"
-
-        # Step 8b: Wait briefly for the process to be fully created
-        Start-Sleep -Milliseconds 300
-
-        # Step 8c: Re-fetch process info to get accurate CreationTime
-        $procInfo = Get-Process -Id $notepadProc.Id -ErrorAction Stop
-        $creationTime = $procInfo.CreationTime
-
-        Write-Host "  Process info: PID=$($procInfo.Id), Name=$($procInfo.Name), CreationTime=$creationTime"
-
-        # Step 8d: Terminate using the actual Stop-NetPulseProcess JEA function
-        $result = Invoke-Command -Session $jeaSession -ScriptBlock {
-            param($Pid, $ProcName, $CreateTime)
-            Stop-NetPulseProcess -ProcessId $Pid -ProcessName $ProcName -CreationTime $CreateTime
-        } -ArgumentList $notepadProc.Id, $notepadProc.Name, $creationTime -ErrorAction Stop
-
-        Write-Host "  Stop-NetPulseProcess result: $($result.Result)"
-
-        # Step 8e: Verify the process has exited
-        Start-Sleep -Milliseconds 500
-        $exited = $notepadProc.HasExited
-        if ($exited) {
-            Write-TestResult -TestName "Notepad process terminated" -Passed $true -Detail "PID $($notepadProc.Id), HasExited=$exited"
-        }
-        else {
-            Write-TestResult -TestName "Notepad process terminated" -Passed $false -Detail "Process still running. PID=$($notepadProc.Id)"
-        }
+        $detail = & $Test
+        $script:Results.Add([pscustomobject]@{ Test = $Name; Passed = $true; Detail = [string]$detail })
     }
     catch {
-        Write-TestResult -TestName "Notepad terminate test" -Passed $false -Detail $_.Exception.Message
+        $script:Results.Add([pscustomobject]@{ Test = $Name; Passed = $false; Detail = $_.Exception.Message })
     }
-    finally {
-        # Clean up any remaining Notepad process (safe fallback)
-        if ($notepadProc -and -not $notepadProc.HasExited) {
+
+    $result = $script:Results[$script:Results.Count - 1]
+    Write-Host "[$(if ($result.Passed) { 'PASS' } else { 'FAIL' })] $($result.Test) - $($result.Detail)"
+}
+
+try {
+Invoke-JEATest 'Session configuration file validates' {
+    $path = Join-Path $PSScriptRoot 'NetPulseAdmin.pssc'
+    if (-not (Test-PSSessionConfigurationFile -Path $path)) {
+        throw "Test-PSSessionConfigurationFile rejected $path."
+    }
+    'Test-PSSessionConfigurationFile returned true'
+}
+
+Invoke-JEATest 'Installed role capability module is present' {
+    $modulePath = Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules\NetPulseJEA'
+    $manifestPath = Join-Path $modulePath 'NetPulseJEA.psd1'
+    $rolePath = Join-Path $modulePath 'RoleCapabilities\NetPulseAdminRoleCapabilities.psrc'
+    foreach ($path in @($manifestPath, $rolePath)) {
+        if (-not (Test-Path $path -PathType Leaf)) { throw "Required installed file missing: $path" }
+    }
+    "Module and role capability found under $modulePath"
+}
+
+Invoke-JEATest 'WinRM service is running' {
+    $service = Get-Service -Name WinRM -ErrorAction Stop
+    if ($service.Status -ne 'Running') { throw "WinRM status is $($service.Status)." }
+    "Status: $($service.Status)"
+}
+
+Invoke-JEATest 'JEA endpoint is registered' {
+    $configuration = Get-PSSessionConfiguration -Name $EndpointName -ErrorAction Stop
+    if (-not $configuration) { throw "Endpoint '$EndpointName' was not found." }
+    "Name: $($configuration.Name)"
+}
+
+Invoke-JEATest 'JEA session opens to localhost' {
+    $script:JeaSession = New-PSSession -ComputerName $ComputerName `
+        -ConfigurationName $EndpointName -Authentication Negotiate -ErrorAction Stop
+    "Session ID: $($script:JeaSession.Id)"
+}
+
+Invoke-JEATest 'Session identity and host are returned' {
+    if (-not $script:JeaSession) { throw 'No JEA session is available.' }
+    $info = Invoke-Command -Session $script:JeaSession -ScriptBlock { Get-NetPulseSessionInfo } -ErrorAction Stop
+    if ($info -is [string]) { $info = $info | ConvertFrom-Json -ErrorAction Stop }
+    if (-not $info.UserName -or -not $info.ConfigurationName) { throw 'Session information is incomplete.' }
+    "Identity: $($info.UserName); Endpoint: $($info.ConfigurationName)"
+}
+
+Invoke-JEATest 'Only intended NetPulse functions are visible' {
+    if (-not $script:JeaSession) { throw 'No JEA session is available.' }
+    $visible = Invoke-Command -Session $script:JeaSession -ScriptBlock {
+        Get-Command -CommandType Function | Where-Object Name -Like 'Get-NetPulse*' | Select-Object -ExpandProperty Name
+    } -ErrorAction Stop
+    $expected = @(
+        'Get-NetPulseComputerInfo', 'Get-NetPulseNetworkInfo', 'Get-NetPulseOperatingSystemInfo',
+        'Get-NetPulseProcesses', 'Get-NetPulseProcessDetails', 'Stop-NetPulseProcess',
+        'Get-NetPulseServices', 'Get-NetPulseServiceDetails', 'Start-NetPulseService',
+        'Stop-NetPulseService', 'Restart-NetPulseService', 'Restart-NetPulseComputer',
+        'Shutdown-NetPulseComputer', 'Get-NetPulseSessionInfo', 'Cancel-NetPulsePowerOperation'
+    ) | Sort-Object
+    $actual = @($visible | Sort-Object -Unique)
+    if (($actual -join "`n") -ne ($expected -join "`n")) {
+        throw "Visible NetPulse function mismatch. Expected [$($expected -join ', ')]; actual [$($actual -join ', ')]."
+    }
+    "Exactly $($actual.Count) approved NetPulse functions are visible"
+}
+
+Invoke-JEATest 'Process information is returned' {
+    if (-not $script:JeaSession) { throw 'No JEA session is available.' }
+    $processes = Invoke-Command -Session $script:JeaSession -ScriptBlock { Get-NetPulseProcesses } -ErrorAction Stop
+    if ($processes -is [string]) { $processes = $processes | ConvertFrom-Json -ErrorAction Stop }
+    if (@($processes).Count -eq 0) { throw 'No process information was returned.' }
+    "Process records: $(@($processes).Count)"
+}
+
+Invoke-JEATest 'Test-created process is terminated' {
+    if (-not $script:JeaSession) { throw 'No JEA session is available.' }
+    $pingPath = Join-Path $env:SystemRoot 'System32\ping.exe'
+    $script:TestProcess = Start-Process -FilePath $pingPath -ArgumentList '-t 127.0.0.1' -PassThru -ErrorAction Stop
+    $script:TerminationRequested = $true
+    $script:TestProcessStartTime = $script:TestProcess.StartTime
+    $processInfo = Get-CimInstance -ClassName Win32_Process `
+        -Filter "ProcessId = $($script:TestProcess.Id)" -ErrorAction Stop
+    $script:TestProcessCreationTime = [System.Management.ManagementDateTimeConverter]::ToDateTime($processInfo.CreationDate)
+    $processName = $processInfo.Name
+    $result = Invoke-Command -Session $script:JeaSession -ScriptBlock {
+        param($ProcessId, $ProcessName, $CreationTime)
+        Stop-NetPulseProcess -ProcessId $ProcessId -ProcessName $ProcessName -CreationTime $CreationTime
+    } -ArgumentList $script:TestProcess.Id, $processName, $script:TestProcessCreationTime -ErrorAction Stop
+    if ($result -is [string]) { $result = $result | ConvertFrom-Json -ErrorAction Stop }
+    if ($result.Result -ne 'terminated' -or [int]$result.ProcessId -ne $script:TestProcess.Id) {
+        throw "Unexpected termination result for PID $($script:TestProcess.Id)."
+    }
+    "Terminated test-created PID $($script:TestProcess.Id)"
+}
+
+Invoke-JEATest 'Termination is verified by the actual PID' {
+    if (-not $script:TestProcess) { throw 'The test process was not created.' }
+    $script:TestProcess.Refresh()
+    if (-not $script:TestProcess.HasExited) { throw "Test-created PID $($script:TestProcess.Id) is still running." }
+    "PID $($script:TestProcess.Id) has exited"
+}
+
+}
+finally {
+    if ($script:JeaSession) {
+        Remove-PSSession -Session $script:JeaSession -ErrorAction SilentlyContinue
+        $script:JeaSession = $null
+    }
+
+    if ($script:TestProcess -and $script:TerminationRequested) {
+        $cleanupError = $null
+        if (-not $script:TestProcess.HasExited) {
             try {
-                Stop-Process -Id $notepadProc.Id -Force -ErrorAction SilentlyContinue
+                $script:TestProcess.Kill()
+                $script:TestProcess.WaitForExit(5000)
             }
             catch {
-                # Ignore cleanup errors
+                $cleanupError = $_.Exception.Message
             }
         }
+        $remaining = Get-Process -Id $script:TestProcess.Id -ErrorAction SilentlyContinue
+        $samePidStillRunning = $remaining -and $remaining.ProcessName -eq 'ping' -and
+            [Math]::Abs(($remaining.StartTime - $script:TestProcessStartTime).TotalSeconds) -lt 2
+        $stillRunning = -not $script:TestProcess.HasExited -or $samePidStillRunning
+        $cleanupPassed = -not $cleanupError -and -not $stillRunning
+        $cleanupDetail = if ($cleanupError) { $cleanupError } elseif ($stillRunning) {
+            "Could not terminate test-created PID $($script:TestProcess.Id)."
+        } else {
+            "Test-created PID $($script:TestProcess.Id) is no longer running."
+        }
+        $script:Results.Add([pscustomobject]@{
+            Test = 'Test process cleanup'; Passed = [bool]$cleanupPassed
+            Detail = $cleanupDetail
+        })
+        $cleanupStatus = if ($cleanupPassed) { 'PASS' } else { 'FAIL' }
+        Write-Host "[$cleanupStatus] Test process cleanup - $cleanupDetail"
     }
 }
 
-# Step 9: Close the JEA session
-Write-Host "Test 9: Close JEA session"
-try {
-    if ($jeaSession) {
-        Invoke-Command -Session $jeaSession -ScriptBlock { } -ErrorAction SilentlyContinue
-        $jeaSession | Remove-PSSession -ErrorAction SilentlyContinue
-        Write-TestResult -TestName "JEA session closed" -Passed $true -Detail "Session removed"
-    }
-}
-catch {
-    Write-TestResult -TestName "JEA session closed" -Passed $false -Detail $_.Exception.Message
-}
-
-# ---------------------------------------------------------------------------
-# Summary
-# ---------------------------------------------------------------------------
-Write-Host ""
-Write-Host "========================================"
-Write-Host "Test summary"
-Write-Host "========================================"
-$passed = ($Script:Results | Where-Object { $_.Passed }) | Measure-Object | Measure-Object -Sum
-$total = $Script:Results.Count
-Write-Host "Passed: $passed/$total"
-Write-Host ""
-
-$allPassed = ($Script:Results | Where-Object { -not $_.Passed }) -eq $null
-if ($allPassed) {
-    Write-Host "All tests passed."
-    exit 0
-}
-else {
-    Write-Host "Some tests FAILED."
-    $Script:Results | Where-Object { -not $_.Passed } | ForEach-Object {
-        Write-Host "  [FAIL] $($_.Test) - $($_.Detail)"
-    }
+$failed = @($script:Results | Where-Object { -not $_.Passed })
+Write-Host ''
+Write-Host "JEA test results: $($script:Results.Count - $failed.Count) passed; $($failed.Count) failed."
+if ($failed.Count -gt 0) {
     exit 1
 }
+exit 0

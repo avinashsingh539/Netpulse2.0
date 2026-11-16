@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import shutil
 import uuid
@@ -18,7 +19,12 @@ from typing import Any
 logger = logging.getLogger("netpulse.server.jea_execution")
 
 JEA_ENDPOINT_NAME = os.getenv("NETPULSE_JEA_ENDPOINT_NAME", "NetPulseAdmin")
+JEA_AUTHENTICATION = os.getenv("NETPULSE_JEA_AUTHENTICATION", "Negotiate")
+JEA_USE_SSL = os.getenv("NETPULSE_JEA_USE_SSL", "").strip().lower() in {"1", "true", "yes"}
 PWSHEXE = shutil.which("pwsh") or shutil.which("powershell") or "pwsh"
+
+if JEA_AUTHENTICATION not in {"Negotiate", "Kerberos"}:
+    raise ValueError("NETPULSE_JEA_AUTHENTICATION must be Negotiate or Kerberos")
 
 APPROVED_JEA_FUNCTIONS = frozenset(
     {
@@ -39,6 +45,17 @@ APPROVED_JEA_FUNCTIONS = frozenset(
         "Cancel-NetPulsePowerOperation",
     }
 )
+
+APPROVED_JEA_PARAMETERS = {
+    "Get-NetPulseProcessDetails": frozenset({"ProcessId"}),
+    "Stop-NetPulseProcess": frozenset({"ProcessId", "ProcessName", "CreationTime"}),
+    "Get-NetPulseServiceDetails": frozenset({"ServiceName"}),
+    "Start-NetPulseService": frozenset({"ServiceName"}),
+    "Stop-NetPulseService": frozenset({"ServiceName"}),
+    "Restart-NetPulseService": frozenset({"ServiceName"}),
+    "Restart-NetPulseComputer": frozenset({"Force"}),
+    "Shutdown-NetPulseComputer": frozenset({"Force"}),
+}
 
 CRITICAL_PROCESSES = frozenset(
     {
@@ -65,15 +82,32 @@ def _new_session_id() -> str:
     return f"jea-{uuid.uuid4().hex}"
 
 
+def _powershell_literal(value: Any) -> str:
+    if value is None:
+        return "$null"
+    if isinstance(value, bool):
+        return "$true" if value else "$false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Non-finite numbers are not valid JEA parameters")
+        return repr(value)
+    if isinstance(value, str):
+        return "'" + value.replace("'", "''") + "'"
+    raise ValueError(f"Unsupported JEA parameter type: {type(value).__name__}")
+
+
 def _build_jea_command(function_name: str, params: dict[str, Any] | None) -> str:
     if function_name not in APPROVED_JEA_FUNCTIONS:
         raise ValueError(f"Function not approved for JEA execution: {function_name}")
-    param_json = json.dumps(params or {})
-    escaped = param_json.replace('"', '`"')
-    return (
-        f"$params = '{escaped}' | ConvertFrom-Json -AsHashtable; "
-        f"& {function_name} @params | ConvertTo-Json -Depth 5"
-    )
+    arguments = []
+    allowed_parameters = APPROVED_JEA_PARAMETERS.get(function_name, frozenset())
+    for name, value in (params or {}).items():
+        if not isinstance(name, str) or name not in allowed_parameters:
+            raise ValueError(f"Parameter not approved for {function_name}: {name}")
+        arguments.append(f"-{name} {_powershell_literal(value)}")
+    return " ".join([function_name, *arguments])
 
 
 def _build_invoke_command(
@@ -82,20 +116,19 @@ def _build_invoke_command(
     params: dict[str, Any] | None = None,
 ) -> list[str]:
     script = _build_jea_command(function_name, params)
+    target = target_host.replace("'", "''")
+    endpoint = JEA_ENDPOINT_NAME.replace("'", "''")
+    use_ssl = " -UseSSL" if JEA_USE_SSL else ""
     cmd = [
         PWSHEXE,
         "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
         "-Command",
         (
-            "$sec = ConvertTo-SecureString -String '' -AsPlainText -Force; "
-            "$cred = New-Object System.Management.Automation.PSCredential('', $sec); "
-            f"Invoke-Command -ComputerName {target_host} "
-            f"-ConfigurationName {JEA_ENDPOINT_NAME} "
-            "-Authentication Negotiate -Credential $cred -ScriptBlock {{ "
+            f"Invoke-Command -ComputerName '{target}' "
+            f"-ConfigurationName '{endpoint}' "
+            f"-Authentication {JEA_AUTHENTICATION}{use_ssl} -ScriptBlock {{ "
             + script
-            + " }} -ErrorAction Stop"
+            + " } -ErrorAction Stop"
         ),
     ]
     return cmd
@@ -115,7 +148,15 @@ async def run_jea_command(
             "exit_code": -1,
         }
 
-    cmd = _build_invoke_command(target_host, function_name, params)
+    try:
+        cmd = _build_invoke_command(target_host, function_name, params)
+    except ValueError as exc:
+        return {
+            "success": False,
+            "output": None,
+            "error": str(exc),
+            "exit_code": -1,
+        }
 
     try:
         proc = await asyncio.create_subprocess_exec(

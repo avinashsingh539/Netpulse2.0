@@ -56,11 +56,20 @@ try {
 try {
     $jeaDir = 'C:\ProgramData\NetPulse\JEA'
     if (Test-Path $jeaDir) {
-        Remove-Item -Path $jeaDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $jeaDir -Recurse -Force -ErrorAction Stop
     }
-    Write-Result -Step 'cleanup_files' -Message 'JEA files removed.' -Success $true
+
+    $moduleDir = Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules\NetPulseJEA'
+    if (Test-Path $moduleDir) {
+        Remove-Item -Path $moduleDir -Recurse -Force -ErrorAction Stop
+    }
+
+    Get-NetFirewallRule -DisplayName 'NetPulse WinRM Management' -ErrorAction SilentlyContinue |
+        Remove-NetFirewallRule -ErrorAction Stop
+    Write-Result -Step 'cleanup_files' -Message 'JEA configuration, role-capability module, and NetPulse firewall rule removed. WinRM service/listeners and transcripts were retained.' -Success $true
 } catch {
-    Write-Result -Step 'cleanup_files' -Message "Warning: $($_.Exception.Message)" -Success $true -Errors @($_.Exception.Message)
+    Write-Result -Step 'cleanup_files' -Message "Failed to clean up JEA files or firewall rule: $($_.Exception.Message)" -Success $false -Errors @($_.Exception.Message)
+    exit 1
 }
 
 # Report Monitoring Only to backend
