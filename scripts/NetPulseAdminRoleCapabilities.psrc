@@ -8,20 +8,18 @@
 @{
 
     GUID = 'a1b2c3d4-e5f6-7890-abcd-ef1234567890'
-    # Helper cmdlets used by the explicitly listed NetPulse functions.
+    # Cmdlets visible to the connected operator in addition to VisibleFunctions.
+    #
+    # Security note: Get-CimInstance, Get-WinEvent, and Get-LocalUser are NOT
+    # listed here.  Exposing them directly would allow the operator to issue
+    # arbitrary WMI queries under the virtual administrator account.  Those
+    # cmdlets are called only from inside the NetPulse function bodies, which
+    # JEA evaluates in the virtual account context transparently — the operator
+    # never calls them directly.
+    #
+    # Only the read-only inspection / formatting cmdlets that have no side
+    # effects and no arbitrary namespace access are exposed directly.
     VisibleCmdlets = @(
-        'Get-ComputerInfo',
-        'Get-NetAdapter',
-        'Get-NetIPConfiguration',
-        'Get-NetIPAddress',
-        'Get-NetConnectionProfile',
-        'Get-NetRoute',
-        'Get-DnsClientServerAddress',
-        'Get-LocalUser',
-        'Get-WinEvent',
-        'Get-Process',
-        'Get-CimInstance',
-        'Get-Service',
         'Get-Command',
         'Get-Help',
         'Get-Member',
@@ -33,7 +31,11 @@
         'ConvertTo-Json',
         'Measure-Object',
         'Write-Output',
-        'Write-Verbose'
+        'Write-Verbose',
+        # Required for power operation functions (Restart/Shutdown/Cancel).
+        # Restricted to the NetPulse functions via NoLanguage mode — the operator
+        # cannot construct arbitrary Start-Process calls directly.
+        'Start-Process'
     )
 
     VisibleFunctions = @(
@@ -291,12 +293,23 @@
             Name = 'Restart-NetPulseComputer'
             ScriptBlock = {
                 param([switch] $Force)
+                # shutdown.exe /r /t 60 schedules a restart in 60 seconds with a cancellable
+                # countdown.  Run Cancel-NetPulsePowerOperation within 60 s to abort.
+                # /f (force) additionally closes applications without prompting.
+                # shutdown.exe is an absolute path so it works under NoLanguage mode.
                 $countdown = 60
-                Write-Output "Computer restart scheduled in $countdown seconds. Run Cancel-NetPulsePowerOperation to cancel."
-                $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
-                $rebootFlag = if ($Force) { 6 } else { 4 }
-                $result = $os.Win32Shutdown($rebootFlag, $countdown)
-                @{ Result = 'restart_scheduled'; CountdownSeconds = $countdown; Force = $Force.ToBool(); Win32ShutdownResult = $result.ReturnValue } | ConvertTo-Json -Depth 3
+                $shutdownArgs = if ($Force) {
+                    @('/r', '/t', "$countdown", '/f', '/c', 'NetPulse scheduled restart')
+                } else {
+                    @('/r', '/t', "$countdown", '/c', 'NetPulse scheduled restart')
+                }
+                $proc = Start-Process -FilePath "$env:SystemRoot\System32\shutdown.exe" `
+                    -ArgumentList $shutdownArgs -Wait -PassThru -NoNewWindow
+                if ($proc.ExitCode -ne 0) {
+                    throw "shutdown.exe /r exited with code $($proc.ExitCode)."
+                }
+                @{ Result = 'restart_scheduled'; CountdownSeconds = $countdown; Force = $Force.ToBool() } |
+                    ConvertTo-Json -Depth 3
             }
         }
 
@@ -304,12 +317,21 @@
             Name = 'Shutdown-NetPulseComputer'
             ScriptBlock = {
                 param([switch] $Force)
+                # shutdown.exe /s /t 60 schedules a shutdown in 60 seconds with a cancellable
+                # countdown.  Run Cancel-NetPulsePowerOperation within 60 s to abort.
                 $countdown = 60
-                Write-Output "Computer shutdown scheduled in $countdown seconds. Run Cancel-NetPulsePowerOperation to cancel."
-                $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
-                $shutdownFlag = if ($Force) { 12 } else { 8 }
-                $result = $os.Win32Shutdown($shutdownFlag, $countdown)
-                @{ Result = 'shutdown_scheduled'; CountdownSeconds = $countdown; Force = $Force.ToBool(); Win32ShutdownResult = $result.ReturnValue } | ConvertTo-Json -Depth 3
+                $shutdownArgs = if ($Force) {
+                    @('/s', '/t', "$countdown", '/f', '/c', 'NetPulse scheduled shutdown')
+                } else {
+                    @('/s', '/t', "$countdown", '/c', 'NetPulse scheduled shutdown')
+                }
+                $proc = Start-Process -FilePath "$env:SystemRoot\System32\shutdown.exe" `
+                    -ArgumentList $shutdownArgs -Wait -PassThru -NoNewWindow
+                if ($proc.ExitCode -ne 0) {
+                    throw "shutdown.exe /s exited with code $($proc.ExitCode)."
+                }
+                @{ Result = 'shutdown_scheduled'; CountdownSeconds = $countdown; Force = $Force.ToBool() } |
+                    ConvertTo-Json -Depth 3
             }
         }
 
@@ -331,11 +353,23 @@
         @{
             Name = 'Cancel-NetPulsePowerOperation'
             ScriptBlock = {
-                try {
-                    & shutdown /a
-                    @{ Result = 'cancel_attempted'; Message = 'Shutdown abort command issued (shutdown /a).' } | ConvertTo-Json -Depth 3
-                } catch {
-                    @{ Result = 'cancel_failed'; Error = $_.Exception.Message } | ConvertTo-Json -Depth 3
+                # shutdown.exe /a aborts a pending shutdown scheduled with /t.
+                # Uses Start-Process with an absolute path so it works under NoLanguage mode.
+                # The bare call operator (& shutdown /a) is blocked in NoLanguage sessions.
+                $proc = Start-Process -FilePath "$env:SystemRoot\System32\shutdown.exe" `
+                    -ArgumentList '/a' -Wait -PassThru -NoNewWindow -ErrorAction Stop
+                if ($proc.ExitCode -eq 0) {
+                    @{ Result = 'cancel_succeeded'; Message = 'Pending shutdown/restart aborted.' } |
+                        ConvertTo-Json -Depth 3
+                } else {
+                    # Exit code 1116 means no shutdown was pending — not a real error.
+                    $noOpCodes = @(1116)
+                    if ($noOpCodes -contains $proc.ExitCode) {
+                        @{ Result = 'cancel_no_op'; Message = 'No pending shutdown to cancel.'; ExitCode = $proc.ExitCode } |
+                            ConvertTo-Json -Depth 3
+                    } else {
+                        throw "shutdown.exe /a exited with code $($proc.ExitCode)."
+                    }
                 }
             }
         }

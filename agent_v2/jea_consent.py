@@ -282,8 +282,10 @@ class JEAConsentDialog(tk.Tk):
             config.JEA_ENDPOINT_NAME,
             "-WinRmPort",
             str(config.JEA_WINRM_PORT),
-            "-AllowedHosts",
-            "127.0.0.1,localhost",
+            "-OperatorUsername",
+            getattr(config, "JEA_OPERATOR_USERNAME", "NetPulseJEAOperator"),
+            "-OperatorGroupName",
+            getattr(config, "JEA_OPERATOR_GROUP", "NetPulseJEAUsers"),
         ]
 
         self.withdraw()

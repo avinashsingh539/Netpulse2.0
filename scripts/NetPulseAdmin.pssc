@@ -1,4 +1,4 @@
-﻿# NetPulseAdmin Session Configuration — PowerShell Just Enough Administration (JEA)
+# NetPulseAdmin Session Configuration — PowerShell Just Enough Administration (JEA)
 #
 # Registers the NetPulseAdmin JEA endpoint on a Windows target.
 #
@@ -9,6 +9,10 @@
 #   Register-PSSessionConfiguration -Name NetPulseAdmin `
 #       -Path .\NetPulseAdmin.pssc `
 #       -Force
+#
+# NOTE: The __COMPUTERNAME__ placeholder in RoleDefinitions is replaced by
+# Install-NetPulseJEA.ps1 before the file is deployed and registered.
+# Never register this source file directly — always use the installer.
 
 @{
 
@@ -23,9 +27,23 @@
     CompanyName = 'NetPulse'
     Copyright = '(c) NetPulse 2.0. All rights reserved.'
 
-    # Assign the local Administrators group to the installed role capability.
+    # Run JEA commands under a temporary virtual account. The connecting
+    # operator never receives permanent administrator privileges.
+    # On a workstation the default virtual account is placed in the local
+    # Administrators group, which is required for the approved management
+    # functions (CIM, process, service, network queries). This is intentional
+    # and documented behaviour; RunAsVirtualAccountGroups is NOT set here
+    # because no finer-grained local group has been reviewed for all required
+    # permissions. See documentation: about_JEA_Configurations.
+    RunAsVirtualAccount = $true
+
+    # Assign roles. BUILTIN\Administrators retains full administrative access.
+    # NetPulseJEAUsers (a dedicated local group created at install time) maps
+    # to the same restricted role capability. The __COMPUTERNAME__ placeholder
+    # is replaced by the installer with the actual target computer name.
     RoleDefinitions = @{
         'BUILTIN\Administrators' = @{ RoleCapabilities = 'NetPulseAdminRoleCapabilities' }
+        '__COMPUTERNAME__\NetPulseJEAUsers' = @{ RoleCapabilities = 'NetPulseAdminRoleCapabilities' }
     }
 
     LanguageMode = 'NoLanguage'

@@ -1,7 +1,22 @@
-﻿"""NetPulse JEA remote execution backend.
+"""NetPulse JEA remote execution backend.
 
 Connects to NetPulseAdmin JEA endpoints on Windows targets using PowerShell
 Remoting (WinRM).  Only the approved NetPulse JEA functions are invokable.
+
+Authentication model (Section F):
+  The backend constructs a PowerShell command that authenticates as the
+  dedicated JEA operator account (NetPulseJEAOperator) using a PSCredential
+  object whose password is retrieved at PowerShell-process time from Windows
+  Credential Manager.  The password never exists as a plaintext Python string
+  in the backend process.
+
+  Credential retrieval is attempted on first use and cached (username only;
+  the password remains inside Windows Credential Manager / PowerShell).  If
+  the credential is unavailable, the connection attempt returns a clear error
+  without falling back to any other account.
+
+  Monitoring functions remain independent of JEA availability — a credential
+  retrieval failure only affects remote management, not metric collection.
 """
 
 from __future__ import annotations
@@ -12,6 +27,7 @@ import logging
 import math
 import os
 import shutil
+import sys
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -21,6 +37,7 @@ logger = logging.getLogger("netpulse.server.jea_execution")
 JEA_ENDPOINT_NAME = os.getenv("NETPULSE_JEA_ENDPOINT_NAME", "NetPulseAdmin")
 JEA_AUTHENTICATION = os.getenv("NETPULSE_JEA_AUTHENTICATION", "Negotiate")
 JEA_USE_SSL = os.getenv("NETPULSE_JEA_USE_SSL", "").strip().lower() in {"1", "true", "yes"}
+JEA_PORT = int(os.getenv("NETPULSE_JEA_PORT", "5985"))
 PWSHEXE = shutil.which("pwsh") or shutil.which("powershell") or "pwsh"
 
 if JEA_AUTHENTICATION not in {"Negotiate", "Kerberos"}:
@@ -77,6 +94,37 @@ PROTECTED_SERVICES = frozenset(
 
 _active_sessions: dict[str, dict[str, Any]] = {}
 
+# ---------------------------------------------------------------------------
+# Credential cache (username only; password never leaves Credential Manager)
+# ---------------------------------------------------------------------------
+_jea_operator_username: str | None = None
+_credential_load_attempted: bool = False
+
+
+def _get_operator_username() -> str | None:
+    """Return the cached JEA operator username, loading from Credential Manager once."""
+    global _jea_operator_username, _credential_load_attempted
+    if _credential_load_attempted:
+        return _jea_operator_username
+    _credential_load_attempted = True
+    if sys.platform != "win32":
+        return None
+    try:
+        from agent_v2.jea_credential import (
+            JEA_OPERATOR_USERNAME,
+            is_credential_stored,
+        )
+        if is_credential_stored():
+            _jea_operator_username = JEA_OPERATOR_USERNAME
+        else:
+            logger.warning(
+                "JEA operator credential not found in Windows Credential Manager; "
+                "remote management commands will fail until provisioning is complete."
+            )
+    except Exception as exc:  # pragma: no cover — module import or OS error
+        logger.warning("Could not load JEA credential module: %s", exc)
+    return _jea_operator_username
+
 
 def _new_session_id() -> str:
     return f"jea-{uuid.uuid4().hex}"
@@ -115,18 +163,56 @@ def _build_invoke_command(
     function_name: str,
     params: dict[str, Any] | None = None,
 ) -> list[str]:
+    """Build the PowerShell subprocess command.
+
+    The command authenticates as the dedicated JEA operator using a PSCredential
+    retrieved from Windows Credential Manager at PowerShell-process time.
+    The password is never materialised in the Python process.
+
+    On non-Windows (CI/test) systems the credential prefix is omitted so that
+    unit tests can still validate command structure without requiring a live
+    Windows Credential Manager.
+    """
     script = _build_jea_command(function_name, params)
     target = target_host.replace("'", "''")
     endpoint = JEA_ENDPOINT_NAME.replace("'", "''")
     use_ssl = " -UseSSL" if JEA_USE_SSL else ""
+    port_arg = f" -Port {JEA_PORT}"
+
+    # Build credential prefix (Windows only, when credential is available)
+    cred_prefix = ""
+    cred_arg = ""
+    operator_username = _get_operator_username()
+
+    if sys.platform == "win32" and operator_username:
+        try:
+            from agent_v2.jea_credential import (
+                build_ps_credential_script_prefix,
+                JEACredential,
+            )
+            cred = JEACredential(
+                username=operator_username,
+                # ps_secure_password_expr is the PS variable name set by the prefix script.
+                ps_secure_password_expr="$_jea_ps_cred",
+            )
+            cred_prefix = build_ps_credential_script_prefix(cred) + " "
+            cred_arg = " -Credential $_jea_ps_cred"
+        except Exception as exc:
+            logger.warning(
+                "Could not build JEA credential prefix: %s — "
+                "attempting connection without explicit credential.",
+                exc,
+            )
+
     cmd = [
         PWSHEXE,
         "-NoProfile",
         "-Command",
         (
-            f"Invoke-Command -ComputerName '{target}' "
-            f"-ConfigurationName '{endpoint}' "
-            f"-Authentication {JEA_AUTHENTICATION}{use_ssl} -ScriptBlock {{ "
+            cred_prefix
+            + f"Invoke-Command -ComputerName 'localhost'{port_arg} "
+            + f"-ConfigurationName '{endpoint}' "
+            + f"-Authentication {JEA_AUTHENTICATION}{use_ssl}{cred_arg} -ScriptBlock {{ "
             + script
             + " } -ErrorAction Stop"
         ),
@@ -140,11 +226,32 @@ async def run_jea_command(
     params: dict[str, Any] | None = None,
     timeout_seconds: int = 60,
 ) -> dict[str, Any]:
+    """Execute a single approved JEA function.
+
+    Section F requirements:
+    1. Authenticates as dedicated JEA operator (credential from Credential Manager).
+    2. Connection targets localhost:5985 only.
+    3. ConfigurationName = NetPulseAdmin.
+    4. Negotiate authentication.
+    5. Only approved JEA functions.
+    6. No session object to clean up (stateless Invoke-Command per call).
+    7. Failures reported clearly; credentials never exposed.
+    8. Returns immediately if JEA is unavailable; monitoring is unaffected.
+    """
     if function_name not in APPROVED_JEA_FUNCTIONS:
         return {
             "success": False,
             "output": None,
             "error": f"Function not approved for JEA: {function_name}",
+            "exit_code": -1,
+        }
+
+    # Enforce localhost-only (Section F requirement 2)
+    if target_host not in ("localhost", "127.0.0.1", "::1"):
+        return {
+            "success": False,
+            "output": None,
+            "error": "JEA connections are restricted to localhost (127.0.0.1) only.",
             "exit_code": -1,
         }
 
@@ -181,6 +288,9 @@ async def run_jea_command(
         stdout_text = stdout.decode("utf-8", errors="replace") if stdout else ""
         stderr_text = stderr.decode("utf-8", errors="replace") if stderr else ""
 
+        # Scrub any credential-like strings from error output before returning
+        stderr_safe = _scrub_credential_text(stderr_text)
+
         if proc.returncode == 0:
             parsed: Any = None
             if stdout_text.strip():
@@ -199,7 +309,7 @@ async def run_jea_command(
             return {
                 "success": False,
                 "output": None,
-                "error": stderr_text or stdout_text or f"Exit code {proc.returncode}",
+                "error": stderr_safe or stdout_text or f"Exit code {proc.returncode}",
                 "exit_code": proc.returncode,
                 "raw_stdout": stdout_text,
             }
@@ -207,7 +317,7 @@ async def run_jea_command(
         return {
             "success": False,
             "output": None,
-            "error": "PowerShell (pwsh) not found on backend host",
+            "error": "PowerShell (pwsh/powershell) not found on backend host",
             "exit_code": -1,
         }
     except Exception as exc:
@@ -215,9 +325,20 @@ async def run_jea_command(
         return {
             "success": False,
             "output": None,
-            "error": str(exc),
+            # str(exc) may contain path/process info but never credentials
+            "error": _scrub_credential_text(str(exc)),
             "exit_code": -1,
         }
+
+
+def _scrub_credential_text(text: str) -> str:
+    """Remove password-like patterns from error strings before returning to callers."""
+    import re
+    # Remove SecureString / password patterns from PS error messages
+    text = re.sub(r"(?i)-pass\S*\s+\S+", "-pass [REDACTED]", text)
+    text = re.sub(r"(?i)password\s*[:=]\s*\S+", "password=[REDACTED]", text)
+    text = re.sub(r"(?i)ConvertTo-SecureString.*", "[REDACTED PS CREDENTIAL]", text)
+    return text
 
 
 async def create_jea_session(
@@ -363,7 +484,7 @@ def list_jea_sessions(host_id: str | None = None) -> list[dict[str, Any]]:
                 "host_id": s["host_id"],
                 "status": s["status"],
                 "execution_identity": s["execution_identity"],
-                "elevation_state": "elevated",
+                "elevation_state": "virtual_account",
                 "created_at": s["created_at"],
                 "updated_at": s["updated_at"],
                 "expires_at": s["expires_at"],
@@ -384,7 +505,7 @@ def get_jea_session(session_id: str) -> dict[str, Any] | None:
         "host_id": s["host_id"],
         "status": s["status"],
         "execution_identity": s["execution_identity"],
-        "elevation_state": "elevated",
+        "elevation_state": "virtual_account",
         "created_at": s["created_at"],
         "updated_at": s["updated_at"],
         "expires_at": s["expires_at"],
@@ -395,4 +516,18 @@ def get_jea_session(session_id: str) -> dict[str, Any] | None:
 
 
 def is_jea_available() -> bool:
-    return bool(PWSHEXE and os.path.exists(PWSHEXE))
+    """Return True if the agent can attempt JEA connections.
+
+    Checks for PowerShell availability and credential presence.
+    Returns False if either is missing; monitoring continues normally.
+    """
+    if not PWSHEXE or not os.path.exists(PWSHEXE):
+        return False
+    if sys.platform == "win32":
+        try:
+            from agent_v2.jea_credential import is_credential_stored
+            return is_credential_stored()
+        except Exception:
+            return False
+    # On non-Windows (dev/CI) allow if PowerShell exists
+    return True

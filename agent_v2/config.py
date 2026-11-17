@@ -113,5 +113,15 @@ JEA_CONSENT_ENABLED_FILE = "jea_enabled"
 JEA_CONSENT_DECLINED_FILE = "jea_declined"
 JEA_CONSENT_FAILED_FILE = "jea_failed"
 
+# ---------------------------------------------------------------------------
+# JEA dedicated operator identity (must match installer defaults)
+# ---------------------------------------------------------------------------
+# Dedicated non-admin local account used by the agent to authenticate to JEA.
+JEA_OPERATOR_USERNAME = os.getenv("NETPULSE_JEA_OPERATOR_USERNAME", "NetPulseJEAOperator")
+# Dedicated local security group whose members may connect to NetPulseAdmin.
+JEA_OPERATOR_GROUP = os.getenv("NETPULSE_JEA_OPERATOR_GROUP", "NetPulseJEAUsers")
+# Windows Credential Manager target name for the JEA operator password.
+JEA_CRED_TARGET = os.getenv("NETPULSE_JEA_CRED_TARGET", "NetPulse/JEA/OperatorPassword")
+
 # Whether the agent is on Windows (detected at runtime).
 IS_WINDOWS = os.name == "nt"
