@@ -1,46 +1,131 @@
-.venv/
+# =============================================================================
+# NetPulse 2.0 — Root .gitignore
+# Single authoritative ignore file for the entire repository.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Python — bytecode and caches
+# -----------------------------------------------------------------------------
 __pycache__/
-.pytest_cache/
 *.py[cod]
-netpulse.db
-netpulse2.db
-netpulse2_test.db
-netpulse2_e2e.db
-netpulse2_agent_e2e.db
-netpulse_v1_backup.db
-.persistence_test.db
+*\.class
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
+*.cover
+nosetests.xml
+junit*.xml
 
-# NetPulse 2.0 temporary test artifacts
-simtest.db
-simtest3.db
+# -----------------------------------------------------------------------------
+# Python — virtual environments
+# -----------------------------------------------------------------------------
+.venv/
+venv/
+env/
+ENV/
 
+# -----------------------------------------------------------------------------
+# Python — build and distribution
+# -----------------------------------------------------------------------------
+*.egg-info/
+dist/
+build/
+MANIFEST
+
+# -----------------------------------------------------------------------------
+# Node.js — dependencies and caches
+# -----------------------------------------------------------------------------
+node_modules/
+
+# -----------------------------------------------------------------------------
+# Frontend — build output and caches
+# -----------------------------------------------------------------------------
+dashboard/dist/
+dashboard/dist-ssr/
+dashboard/build/
+dashboard/tsconfig.tsbuildinfo
+*.tsbuildinfo
+
+# -----------------------------------------------------------------------------
+# Environment files — allow only the example template
+# -----------------------------------------------------------------------------
 .env
 .env.*
 !.env.example
-dist/
-build/
-node_modules/
-*.spec
-agent.err
-agent.out
-agenterr.txt
-agentout.txt
-backend.err
-backend.out
-pytest_out.txt
-test_results.xml
-test_output.txt
-test_output2.txt
-test_result.txt
-*.db-wal
-*.db-shm
-*.db-journal
-*.db
-*.log
-.server.log
-.netpulse_agent/
-tsconfig.tsbuildinfo
-playwright-report/
-test-results/
-(.venv)
 
+# -----------------------------------------------------------------------------
+# Logs
+# -----------------------------------------------------------------------------
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# -----------------------------------------------------------------------------
+# Local SQLite databases (generated at runtime; not migrations or fixtures)
+# -----------------------------------------------------------------------------
+*.db
+*.sqlite
+*.sqlite3
+
+# -----------------------------------------------------------------------------
+# NetPulse agent credential store (generated per-host at enrollment time)
+# -----------------------------------------------------------------------------
+.netpulse_agent/
+
+# -----------------------------------------------------------------------------
+# PyInstaller artifacts
+# -----------------------------------------------------------------------------
+*.spec
+*.exe
+*.pyd
+
+# -----------------------------------------------------------------------------
+# IDE and editor files
+# -----------------------------------------------------------------------------
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+*.swo
+*.swp
+*~
+
+# -----------------------------------------------------------------------------
+# Operating system files
+# -----------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# -----------------------------------------------------------------------------
+# Temporary files and directories
+# -----------------------------------------------------------------------------
+*.tmp
+*.temp
+*.bak
+*.orig
+.cache/
+
+# -----------------------------------------------------------------------------
+# Playwright test artifacts (E2E test runner output)
+# -----------------------------------------------------------------------------
+test-results/
+playwright-report/
+
+# -----------------------------------------------------------------------------
+# Coverage and reporting tools
+# -----------------------------------------------------------------------------
+.nyc_output/
